@@ -1,0 +1,248 @@
+name: immortalwrt-24.10-latest-imagebuilder-rax3000m
+
+# 本工作流自动选择 ImmortalWrt 24.10 系列里「最新且带 filogic ImageBuilder」的版本。
+# 固件是 OpenWrt U-Boot 布局的 .itb（UBI 里是 fit 卷，设备树无 NMBM），只适合已换成官方 U-Boot 的路由器。
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "设备 profile"
+        default: "cmcc_rax3000m"
+        required: true
+      extra_pkgs:
+        description: "可选：额外软件包名，空格分隔"
+        default: ""
+        required: false
+      release:
+        description: "发布到 Release（仓库公开则人人可下载）并清理旧 Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  SERIES: "24.10"
+  LAN_IP: "192.168.10.1"
+
+  # 基础包：缺任何一个就让编译失败
+  CORE_PKGS: >-
+    luci luci-i18n-base-zh-cn
+    luci-app-ttyd luci-i18n-ttyd-zh-cn
+    luci-app-ddns luci-i18n-ddns-zh-cn
+    luci-app-upnp luci-i18n-upnp-zh-cn
+    luci-proto-wireguard kmod-wireguard wireguard-tools
+    kmod-nft-tproxy kmod-nft-socket kmod-tun
+    ca-bundle curl unzip tar
+    block-mount kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
+    kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
+    e2fsprogs f2fsck mkf2fs
+    mt7981-wo-firmware
+
+  # 想要的包：缺哪个会自动剔除并在摘要里列出，不会悄悄丢掉
+  WANT_PKGS: >-
+    luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
+    zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
+    luci-app-passwall luci-i18n-passwall-zh-cn
+    luci-proto-ipv6 odhcp6c odhcpd-ipv6only
+    samba4 luci-app-samba4 luci-i18n-samba4-zh-cn
+
+  # 不需要的包：先尝试排除；排除失败或导致编译失败时，自动退回「不排除」并在摘要里提醒
+  EXCLUDE_PKGS: >-
+    shadowsocks-rust-sslocal shadowsocks-rust-ssserver
+    shadowsocksr-libev-ssr-redir simple-obfs-client
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential zstd wget curl python3 gawk file rsync xz-utils
+
+      - name: 自动选择 24.10 系列最新版本，下载并校验 ImageBuilder
+        run: |
+          ROOT="https://downloads.immortalwrt.org/releases"
+          SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
+          VER=""
+          for v in $(curl -fsSL "$ROOT/" | grep -oE "${SER_RE}\.[0-9]+" | sort -uV | tac); do
+            if curl -fsSL "$ROOT/$v/targets/mediatek/filogic/" | grep -q 'immortalwrt-imagebuilder'; then VER="$v"; break; fi
+          done
+          test -n "$VER" || { echo "::error::找不到 ${SERIES} 系列里带 filogic ImageBuilder 的版本"; exit 1; }
+          echo "使用版本: $VER"
+          echo "RESOLVED_VER=$VER" >> "$GITHUB_ENV"
+          BASE="$ROOT/$VER/targets/mediatek/filogic"
+          FILE=$(curl -fsSL "$BASE/" | grep -oE 'immortalwrt-imagebuilder-[A-Za-z0-9._-]+\.tar\.(zst|xz)' | head -n1)
+          test -n "$FILE" || { echo "::error::在 $BASE 找不到 ImageBuilder 文件"; exit 1; }
+          wget -q "$BASE/$FILE"
+          wget -q "$BASE/sha256sums"
+          sha256sum -c sha256sums --ignore-missing
+          tar -xf "$FILE"
+          rm -f "$FILE"
+          mv immortalwrt-imagebuilder-*/ ib
+
+      - name: 确认 profile 存在
+        working-directory: ib
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          make info | tee info.txt
+          {
+            echo "### 本版本里和 RAX3000M 有关的 profile"
+            grep -i rax3000m info.txt | sed 's/^/- /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "^${PROFILE}:" info.txt || { echo "::error::profile ${PROFILE} 不存在"; exit 1; }
+
+      - name: 写入首次启动配置（默认 LAN 地址）
+        working-directory: ib
+        run: |
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-lan-ip <<EOS
+          #!/bin/sh
+          uci -q delete network.lan.ipaddr
+          uci set network.lan.ipaddr='${LAN_IP}'
+          uci set network.lan.netmask='255.255.255.0'
+          uci commit network
+          exit 0
+          EOS
+          chmod +x files/etc/uci-defaults/99-lan-ip
+          cat files/etc/uci-defaults/99-lan-ip
+
+      - name: 编译（缺包自动剔除；排除失败自动退回不排除）
+        working-directory: ib
+        env:
+          PROFILE: ${{ inputs.profile }}
+          EXTRA: ${{ inputs.extra_pkgs }}
+        run: |
+          set -o pipefail
+          BASE_ARGS="-dnsmasq dnsmasq-full"
+          EXCL=""
+          for p in $EXCLUDE_PKGS; do EXCL="$EXCL -$p"; done
+          WANT=$(echo $WANT_PKGS $EXTRA)
+          REMOVED_ALL=""
+          build() { make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"; }
+
+          # 从日志里找「请求的包不存在」：兼容 apk 与 opkg 两种报错格式。
+          # 注意：不能把 opkg 的 "Cannot install package X" 也当作缺包，那也可能是依赖冲突，会误删 passwall。
+          find_missing() {
+            { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}'
+              grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//"
+            } | sort -u | tr '\n' ' '
+          }
+
+          USE_EXCL=1
+          FAILED=1
+          for attempt in 1 2 3; do
+            ARGS="$BASE_ARGS $CORE_PKGS $WANT"
+            [ "$USE_EXCL" = 1 ] && ARGS="$ARGS $EXCL"
+            echo "===== 第 $attempt 次尝试（排除=$USE_EXCL）====="
+            if build "$ARGS" "build-$attempt.log"; then FAILED=0; break; fi
+
+            MISSING=$(find_missing "build-$attempt.log")
+            CHANGED=0
+            if [ -n "$MISSING" ]; then
+              echo "日志里提到不存在的包：$MISSING"
+              for m in $MISSING; do
+                case " $CORE_PKGS " in *" $m "*) echo "::error::基础包缺失：$m"; exit 1 ;; esac
+              done
+              NEW=""
+              for p in $WANT; do
+                case " $MISSING " in
+                  *" $p "*) REMOVED_ALL="$REMOVED_ALL $p" ;;
+                  *) NEW="$NEW $p" ;;
+                esac
+              done
+              NEW=$(echo $NEW)
+              if [ "$NEW" != "$WANT" ]; then WANT="$NEW"; CHANGED=1; fi
+            fi
+            [ "$CHANGED" = 1 ] && continue
+
+            if [ "$USE_EXCL" = 1 ]; then
+              echo "::warning::带排除参数的编译失败，退回不排除重试"
+              USE_EXCL=0
+              echo "EXCL_REVERTED=1" >> "$GITHUB_ENV"
+              continue
+            fi
+            break
+          done
+          [ "$FAILED" = 0 ] || { echo "::error::编译失败，请看 build-*.log"; exit 1; }
+          echo "FINAL_ATTEMPT=$attempt" >> "$GITHUB_ENV"
+          echo "FINAL_WANT=$WANT" >> "$GITHUB_ENV"
+          echo "MISSING_WANT=$(echo $REMOVED_ALL)" >> "$GITHUB_ENV"
+
+      - name: 校验产物与包清单
+        working-directory: ib
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          OUT=bin/targets/mediatek/filogic
+          ls -lh $OUT
+          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.*)
+          test -s "$IMG"
+          (cd $OUT && sha256sum "$(basename "$IMG")" | tee image.sha256)
+          MAN=$(ls $OUT/*.manifest | head -n1)
+          {
+            echo "## 固件校验（ImmortalWrt ${RESOLVED_VER}）"
+            echo "固件文件：$(basename "$IMG")，大小 $(stat -c %s "$IMG") 字节"
+            echo "默认 LAN 地址：${LAN_IP}（首次启动时由 uci-defaults 写入）"
+            echo
+            echo "> **警告**：这是 OpenWrt U-Boot 布局（fit 卷，无 NMBM）的固件，只适合已换成官方 U-Boot 的路由器。"
+            echo
+            echo "### 已写进固件（含版本号）"
+            for p in $CORE_PKGS $FINAL_WANT; do grep "^$p - " "$MAN" | sed 's/^/- /'; done
+            echo
+            echo "### 想要的包：**源里没有，已剔除**"
+            for p in ${MISSING_WANT:-}; do echo "- $p"; done
+            echo
+            echo "### 排除的包"
+            if [ "${EXCL_REVERTED:-0}" = 1 ]; then
+              echo "- **排除参数导致编译失败，已退回不排除重编**。下面这些包因此留在了固件里（若存在）："
+            else
+              echo "- 已尝试排除。仍然留在固件里的（说明被依赖带入、排除没生效）："
+            fi
+            FOUND=0
+            for p in $EXCLUDE_PKGS; do
+              if grep -q "^$p - " "$MAN"; then echo "  - $p"; FOUND=1; fi
+            done
+            [ "$FOUND" = 1 ] || echo "  - 无（四个都不在固件里）"
+          } | tee final-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: rax3000m-immortalwrt-24.10-latest-${{ inputs.profile }}
+          path: |
+            ib/bin/targets/mediatek/filogic/*
+            ib/build-*.log
+            ib/info.txt
+            ib/final-report.md
+
+      - name: 生成 Release 标识
+        id: tag
+        if: ${{ inputs.release == true }}
+        working-directory: ib
+        run: |
+          echo "release_tag=immortalwrt-${RESOLVED_VER}-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+          cat bin/targets/mediatek/filogic/image.sha256 > ../release.txt
+
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        if: ${{ inputs.release == true }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          body_path: release.txt
+          files: ib/bin/targets/mediatek/filogic/*
+
+      - name: 清理旧 Release
+        uses: dev-drprasad/delete-older-releases@master
+        if: ${{ inputs.release == true }}
+        continue-on-error: true
+        with:
+          keep_latest: 5
+          delete_tags: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
