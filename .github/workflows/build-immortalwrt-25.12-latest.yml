@@ -54,7 +54,7 @@ env:
 
   # 不需要的包：先尝试排除；排除失败或导致编译失败时，自动退回「不排除」并在摘要里提醒
   EXCLUDE_PKGS: >-
-    shadowsocksr-libev-ssr-redir v2ray-plugin
+    shadowsocksr-libev-ssr-redir 
 
 jobs:
   build:
