@@ -1,4 +1,4 @@
-name: immortalwrt-25.12-latest-imagebuilder-rax3000m
+name: OpenWrt-25.12-latest-imagebuilder-rax3000m
 
 # 本工作流自动选择 ImmortalWrt 25.12 系列里「最新且带 filogic ImageBuilder」的版本。
 # 固件是 OpenWrt U-Boot 布局的 .itb（UBI 里是 fit 卷，设备树无 NMBM），只适合已换成官方 U-Boot 的路由器。
