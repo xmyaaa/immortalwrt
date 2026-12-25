@@ -29,7 +29,6 @@ env:
   # 基础包：缺任何一个就让编译失败
   CORE_PKGS: >-
     luci luci-i18n-base-zh-cn
-    luci-i18n-firewall-zh-cn
     luci-app-ttyd luci-i18n-ttyd-zh-cn
     luci-app-ddns luci-i18n-ddns-zh-cn
     luci-app-upnp luci-i18n-upnp-zh-cn
@@ -130,9 +129,9 @@ jobs:
           # 从日志里找「请求的包不存在」：兼容 apk 与 opkg 两种报错格式。
           # 注意：不能把 opkg 的 "Cannot install package X" 也当作缺包，那也可能是依赖冲突，会误删 passwall。
           find_missing() {
-            { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}'
-              grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//"
-            } | sort -u | tr '\n' ' '
+            { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}' || true
+              grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//" || true
+            } | sort -u | tr '\n' ' ' || true
           }
 
           USE_EXCL=1
