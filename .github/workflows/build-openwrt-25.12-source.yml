@@ -1,0 +1,313 @@
+name: openwrt-25.12-latest-source-rax3000m
+
+# 从 git 源码编译 OpenWrt 官方 25.12 系列「最新发布标签」（形如 v25.12.7）。
+# 为了拿到官方软件源里没有的包，额外加入：
+#   - passwall 及其依赖包的源码仓库（xiaorouji/openwrt-passwall-packages、Openwrt-Passwall/openwrt-passwall）
+#   - ZeroTier、vlmcsd 的 LuCI 界面（取自 immortalwrt/luci，官方 luci 里没有）
+# 固件是 OpenWrt U-Boot 布局的 .itb（UBI 里是 fit 卷，设备树无 NMBM），只适合已换成官方 U-Boot 的路由器。
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_pkgs:
+        description: "可选：额外软件包名，空格分隔"
+        default: ""
+        required: false
+      golang_branch:
+        description: "sbwml golang 分支（新版 xray/sing-box 需要较新的 Go，默认 27.x）"
+        default: "27.x"
+        required: false
+      release:
+        description: "发布到 Release（仓库公开则人人可下载）并清理旧 Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  SERIES: "25.12"
+  REPO_URL: "https://github.com/openwrt/openwrt"
+  LAN_IP: "192.168.10.1"
+  GOLANG_BRANCH: ${{ inputs.golang_branch || '27.x' }}
+
+  # 基础包：缺任何一个就让编译失败
+  CORE_PKGS: >-
+    luci luci-i18n-base-zh-cn
+    luci-i18n-firewall-zh-cn
+    luci-app-ttyd luci-i18n-ttyd-zh-cn
+    luci-app-ddns luci-i18n-ddns-zh-cn
+    luci-app-upnp luci-i18n-upnp-zh-cn
+    luci-i18n-firewall-zh-cn
+    luci-i18n-package-manager-zh-cn
+    luci-proto-wireguard kmod-wireguard wireguard-tools
+    kmod-nft-tproxy kmod-nft-socket kmod-tun
+    ca-bundle curl unzip tar
+    block-mount kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
+    kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
+    e2fsprogs f2fsck mkf2fs
+    mt7981-wo-firmware
+
+  # 想要的包：缺哪个会在摘要里列出，不会悄悄丢掉
+  WANT_PKGS: >-
+    luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
+    zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
+    luci-app-passwall luci-i18n-passwall-zh-cn
+    luci-proto-ipv6 odhcp6c odhcpd-ipv6only
+    luci-app-samba4 luci-i18n-samba4-zh-cn
+    v2ray-geosite v2ray-geoip simple-obfs-client
+
+  # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
+  EXCLUDE_PKGS: >-
+    shadowsocksr-libev-ssr-redir
+  # passwall 里和上面对应的开关名（按 passwall 源码常见写法，未验证；写错不会报错，摘要会如实显示包有没有进固件）
+  EXCLUDE_FLAGS: "ShadowsocksR_Libev_Client"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: 释放磁盘空间并安装依赖
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3 python3-distutils python3-setuptools \
+            rsync swig unzip zlib1g-dev file wget curl ccache xsltproc libelf-dev zstd libpython3-dev
+          df -h /
+
+      - name: 自动选择 25.12 系列最新发布标签并拉取源码
+        run: |
+          SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
+          TAG=$(git ls-remote --tags --refs "$REPO_URL" "refs/tags/v${SERIES}.*" | awk '{print $2}' | sed 's#refs/tags/##' | grep -E "^v${SER_RE}\.[0-9]+$" | sort -V | tail -n1)
+          test -n "$TAG" || { echo "::error::在 $REPO_URL 里找不到 v${SERIES}.x 发布标签"; exit 1; }
+          echo "使用标签: $TAG"
+          echo "OPENWRT_TAG=$TAG" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch "$TAG" "$REPO_URL" openwrt
+
+      - name: 加入 passwall 软件源并更新 feeds
+        working-directory: openwrt
+        run: |
+          {
+            echo "src-git passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git"
+            echo "src-git passwall_luci https://github.com/Openwrt-Passwall/openwrt-passwall.git"
+          } >> feeds.conf.default
+          ./scripts/feeds update -a
+          for f in packages luci passwall_packages passwall_luci; do
+            test -d "feeds/$f" || { echo "::error::feeds/$f 没有拉取成功"; exit 1; }
+          done
+
+      - name: 取 ZeroTier 与 vlmcsd 的 LuCI 界面（官方 luci 里没有）
+        working-directory: openwrt
+        run: |
+          USED=""
+          for BR in openwrt-25.12 master; do
+            rm -rf /tmp/iwluci
+            if git clone --depth 1 --filter=blob:none --sparse -b "$BR" https://github.com/immortalwrt/luci.git /tmp/iwluci; then USED="$BR"; break; fi
+          done
+          test -n "$USED" || { echo "::error::拉取 immortalwrt/luci 失败"; exit 1; }
+          echo "immortalwrt/luci 使用分支: $USED"
+          echo "IWLUCI_BRANCH=$USED" >> "$GITHUB_ENV"
+          (cd /tmp/iwluci && git sparse-checkout set applications/luci-app-zerotier applications/luci-app-vlmcsd)
+          for a in luci-app-zerotier luci-app-vlmcsd; do
+            test -d "/tmp/iwluci/applications/$a" || { echo "::error::immortalwrt/luci 里没有 $a"; exit 1; }
+            rm -rf "package/$a"
+            cp -r "/tmp/iwluci/applications/$a" "package/$a"
+            sed -i 's#include \.\./\.\./luci\.mk#include $(TOPDIR)/feeds/luci/luci.mk#' "package/$a/Makefile"
+            grep -n 'luci.mk' "package/$a/Makefile"
+          done
+
+      - name: 去掉与 passwall 重名的官方包，替换 golang，安装 feeds
+        working-directory: openwrt
+        run: |
+          # passwall 依赖包要用它自己仓库里的版本，先删掉官方 packages feed 里同名的
+          for p in xray-core v2ray-geodata sing-box chinadns-ng dns2socks hysteria ipt2socks microsocks naiveproxy \
+                   shadowsocks-libev shadowsocks-rust shadowsocksr-libev simple-obfs tcping trojan-plus tuic-client \
+                   v2ray-plugin xray-plugin geoview shadow-tls; do
+            rm -rf feeds/packages/net/$p feeds/packages/utils/$p
+          done
+          ./scripts/feeds install -a
+          ./scripts/feeds install -a -f -p passwall_packages
+          ./scripts/feeds install -a -f -p passwall_luci
+
+          echo "替换 golang 为 sbwml ${GOLANG_BRANCH}"
+          rm -rf feeds/packages/lang/golang
+          git clone --depth 1 -b "$GOLANG_BRANCH" https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
+
+          # sbwml 的 Makefile 里 PKG_HASH 偶尔和官方源码包对不上：以 go.dev 官方发布的 sha256 为准核对。取不到官方值时保持原样
+          MK=feeds/packages/lang/golang/golang/Makefile
+          if [ -f "$MK" ]; then
+            MAJ=$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$MK" | head -n1 | tr -d ' \r')
+            PAT=$(sed -n 's/^GO_VERSION_PATCH:=//p' "$MK" | head -n1 | tr -d ' \r')
+            OLD=$(sed -n 's/^PKG_HASH:=//p' "$MK" | head -n1 | tr -d ' \r')
+            if [ -n "$MAJ" ] && [ -n "$OLD" ]; then
+              VER="$MAJ${PAT:+.$PAT}"
+              OFF=$(curl -fsSL --retry 3 'https://go.dev/dl/?mode=json&include=all' | GOVER="$VER" python3 -c '
+          import json, os, sys
+          v = "go" + os.environ["GOVER"]
+          fn = v + ".src.tar.gz"
+          for r in json.load(sys.stdin):
+              if r.get("version") == v:
+                  for f in r.get("files", []):
+                      if f.get("filename") == fn:
+                          print(f["sha256"]); sys.exit(0)
+          sys.exit(1)
+          ' 2>/dev/null) || OFF=""
+              if echo "$OFF" | grep -qE '^[0-9a-f]{64}$'; then
+                if [ "$OFF" = "$OLD" ]; then echo "go$VER 的 PKG_HASH 与官方一致"
+                else echo "go$VER 的 PKG_HASH 与官方不一致，已改为官方值（Makefile=$OLD 官方=$OFF）"; sed -i "s/^PKG_HASH:=.*/PKG_HASH:=$OFF/" "$MK"; fi
+              else
+                echo "没能从 go.dev 取得 go$VER 的官方哈希，保持 Makefile 原样"
+              fi
+            fi
+          fi
+
+      - name: 生成 .config 并确认设备和软件包
+        working-directory: openwrt
+        env:
+          EXTRA: ${{ inputs.extra_pkgs }}
+        run: |
+          {
+            echo "CONFIG_TARGET_mediatek=y"
+            echo "CONFIG_TARGET_mediatek_filogic=y"
+            echo "CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m=y"
+            echo "# CONFIG_PACKAGE_dnsmasq is not set"
+            echo "CONFIG_PACKAGE_dnsmasq-full=y"
+            for p in $(echo $CORE_PKGS $WANT_PKGS $EXTRA | tr ' ' '\n' | awk '!seen[$0]++'); do echo "CONFIG_PACKAGE_${p}=y"; done
+            for p in $EXCLUDE_PKGS; do echo "# CONFIG_PACKAGE_${p} is not set"; done
+            for f in $EXCLUDE_FLAGS; do echo "# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_${f} is not set"; done
+          } > .config
+          make defconfig
+          if ! grep -q '^CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m=y' .config; then
+            echo "::error::cmcc_rax3000m 设备没有被选中，可能是该版本改了设备名"
+            grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)' .config || true
+            grep -rhoE 'cmcc_rax3000m[A-Za-z0-9_-]*' target/linux/mediatek/image/*.mk | sort -u
+            exit 1
+          fi
+          CORE_MISSING=""; WANT_MISSING=""
+          for p in $(echo $CORE_PKGS | tr ' ' '\n' | awk '!seen[$0]++'); do
+            grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config || CORE_MISSING="$CORE_MISSING $p"
+          done
+          for p in $(echo $WANT_PKGS $EXTRA | tr ' ' '\n' | awk '!seen[$0]++'); do
+            grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config || WANT_MISSING="$WANT_MISSING $p"
+          done
+          echo "WANT_MISSING=$(echo $WANT_MISSING)" >> "$GITHUB_ENV"
+          if [ -n "$CORE_MISSING" ]; then echo "::error::基础包不存在或被依赖关系剔除：$CORE_MISSING"; exit 1; fi
+          [ -z "$WANT_MISSING" ] || echo "::warning::想要的包没有被选中（源里没有）：$WANT_MISSING"
+
+      - name: 写入首次启动配置（默认 LAN 地址）
+        working-directory: openwrt
+        run: |
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-lan-ip <<EOS
+          #!/bin/sh
+          uci -q delete network.lan.ipaddr
+          uci set network.lan.ipaddr='${LAN_IP}'
+          uci set network.lan.netmask='255.255.255.0'
+          uci commit network
+          exit 0
+          EOS
+          chmod +x files/etc/uci-defaults/99-lan-ip
+          cat files/etc/uci-defaults/99-lan-ip
+
+      - name: 下载源码包并预检 Go 版本
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+          # 单独提前下载 Go 源码：make download 不会下载它，等编译阶段才失败要白等很久
+          if ! make package/feeds/packages/golang/host/download V=s; then
+            echo "::error::Go 源码下载失败。常见原因：该 Go 版本刚发布，镜像还没同步。请隔一两天再试，或换 golang_branch"
+            grep -nE 'PKG_VERSION|GO_VERSION|PKG_HASH|URL|MIRROR' feeds/packages/lang/golang/golang/Makefile | head -30 || true
+            exit 1
+          fi
+          # 预检：各 Go 软件包的 go.mod 要求的最低 Go 版本，不能高于当前 Go
+          MK=feeds/packages/lang/golang/golang/Makefile
+          GOV="$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' $MK | head -n1 | tr -d ' \r')$(p=$(sed -n 's/^GO_VERSION_PATCH:=//p' $MK | head -n1 | tr -d ' \r'); [ -n "$p" ] && echo ".$p")"
+          echo "当前提供的 Go 版本：$GOV"
+          FAIL=0
+          for f in dl/Xray-core-* dl/xray-core-* dl/sing-box-* dl/hysteria-* dl/geoview-* dl/v2ray-plugin-* dl/xray-plugin-*; do
+            [ -f "$f" ] || continue
+            REQ=$(tar -xOf "$f" --wildcards --no-wildcards-match-slash '*/go.mod' 2>/dev/null | sed -n 's/^go \([0-9][0-9.]*\).*/\1/p' | head -n1)
+            [ -n "$REQ" ] || { echo "（读不到 $f 的 go.mod，跳过）"; continue; }
+            TOP=$(printf '%s\n%s\n' "$REQ" "$GOV" | sort -V | tail -n1)
+            if [ "$TOP" != "$GOV" ]; then echo "::error::$(basename $f) 要求 Go >= $REQ，但当前只有 Go $GOV"; FAIL=1
+            else echo "OK  $(basename $f) 要求 Go >= $REQ"; fi
+          done
+          [ "$FAIL" = 0 ] || { echo "::error::请换更新的 golang_branch，已提前终止，避免白白编译"; exit 1; }
+
+      - name: 编译固件
+        working-directory: openwrt
+        run: |
+          echo "$(nproc) 线程编译"
+          make -j$(nproc) || make -j1 || make -j1 V=s
+
+      - name: 校验产物与包清单
+        working-directory: openwrt
+        run: |
+          OUT=bin/targets/mediatek/filogic
+          ls -lh $OUT
+          IMG=$(ls $OUT/*-cmcc_rax3000m-squashfs-sysupgrade.*)
+          test -s "$IMG"
+          (cd $OUT && sha256sum "$(basename "$IMG")" | tee image.sha256)
+          MAN=$(ls $OUT/*.manifest | head -n1)
+          {
+            echo "## 固件校验（OpenWrt ${OPENWRT_TAG} 源码编译）"
+            echo "固件文件：$(basename "$IMG")，大小 $(stat -c %s "$IMG") 字节"
+            echo "默认 LAN 地址：${LAN_IP}（首次启动时由 uci-defaults 写入）"
+            echo "immortalwrt/luci 取用分支：${IWLUCI_BRANCH:-未知}"
+            echo
+            echo "> **警告**：这是 OpenWrt U-Boot 布局（fit 卷，无 NMBM）的固件，只适合已换成官方 U-Boot 的路由器。"
+            echo
+            echo "### 已写进固件（含版本号）"
+            for p in $CORE_PKGS $WANT_PKGS; do grep "^$p - " "$MAN" | sed 's/^/- /'; done | sort -u
+            echo
+            echo "### 想要的包：**没有进入固件**"
+            for p in $WANT_PKGS ${EXTRA:-}; do grep -q "^$p - " "$MAN" || echo "- $p"; done
+            echo
+            echo "### 排除的包：仍然留在固件里的（说明被依赖带入、排除没生效）"
+            FOUND=0
+            for p in $EXCLUDE_PKGS; do
+              if grep -q "^$p - " "$MAN"; then echo "- $p"; FOUND=1; fi
+            done
+            [ "$FOUND" = 1 ] || echo "- 无（排除列表里的包都不在固件里）"
+          } | tee final-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: rax3000m-openwrt-25.12-source
+          path: |
+            openwrt/bin/targets/mediatek/filogic/*
+            openwrt/.config
+            openwrt/final-report.md
+
+      - name: 生成 Release 标识
+        id: tag
+        if: ${{ inputs.release == true }}
+        working-directory: openwrt
+        run: |
+          echo "release_tag=openwrt-${OPENWRT_TAG}-source-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+          cat bin/targets/mediatek/filogic/image.sha256 > ../release.txt
+
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        if: ${{ inputs.release == true }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          body_path: release.txt
+          files: openwrt/bin/targets/mediatek/filogic/*
+
+      - name: 清理旧 Release
+        uses: dev-drprasad/delete-older-releases@master
+        if: ${{ inputs.release == true }}
+        continue-on-error: true
+        with:
+          keep_latest: 5
+          delete_tags: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
