@@ -14,8 +14,8 @@ on:
         default: ""
         required: false
       golang_branch:
-        description: "sbwml golang 分支（新版 xray/sing-box 需要较新的 Go，默认 27.x）"
-        default: "27.x"
+        description: "留空 = 使用官方 packages 自带的 Go（从日志里的警告推断官方 25.12.7 已带 golang1.27）；填分支名（如 27.x）= 改用 sbwml 的 golang"
+        default: ""
         required: false
       release:
         description: "发布到 Release（仓库公开则人人可下载）并清理旧 Release"
@@ -29,7 +29,7 @@ env:
   SERIES: "25.12"
   REPO_URL: "https://github.com/openwrt/openwrt"
   LAN_IP: "192.168.10.1"
-  GOLANG_BRANCH: ${{ inputs.golang_branch || '27.x' }}
+  GOLANG_BRANCH: ${{ inputs.golang_branch || '' }}
 
   # 基础包：缺任何一个就让编译失败
   CORE_PKGS: >-
@@ -98,18 +98,24 @@ jobs:
             test -d "feeds/$f" || { echo "::error::feeds/$f 没有拉取成功"; exit 1; }
           done
 
-      - name: 取 ZeroTier 与 vlmcsd 的 LuCI 界面（官方 luci 里没有）
+      - name: 取 ZeroTier、vlmcsd 的 LuCI 界面和 vlmcsd 主程序（官方源里没有）
         working-directory: openwrt
         run: |
-          USED=""
-          for BR in openwrt-25.12 master; do
-            rm -rf /tmp/iwluci
-            if git clone --depth 1 --filter=blob:none --sparse -b "$BR" https://github.com/immortalwrt/luci.git /tmp/iwluci; then USED="$BR"; break; fi
-          done
-          test -n "$USED" || { echo "::error::拉取 immortalwrt/luci 失败"; exit 1; }
-          echo "immortalwrt/luci 使用分支: $USED"
-          echo "IWLUCI_BRANCH=$USED" >> "$GITHUB_ENV"
-          (cd /tmp/iwluci && git sparse-checkout set applications/luci-app-zerotier applications/luci-app-vlmcsd)
+          # 取 immortalwrt 仓库里的某几个目录：先试 openwrt-25.12 分支，再试 master
+          fetch_iw() { # $1=仓库名 $2=本地目录 $3...=要取的路径
+            local REPO="$1" DIR="$2"; shift 2
+            local USED=""
+            for BR in openwrt-25.12 master; do
+              rm -rf "$DIR"
+              if git clone --depth 1 --filter=blob:none --sparse -b "$BR" "https://github.com/immortalwrt/$REPO.git" "$DIR"; then USED="$BR"; break; fi
+            done
+            test -n "$USED" || { echo "::error::拉取 immortalwrt/$REPO 失败"; return 1; }
+            (cd "$DIR" && git sparse-checkout set "$@")
+            echo "immortalwrt/$REPO 使用分支: $USED"
+            FETCHED_BRANCH="$USED"
+          }
+          fetch_iw luci /tmp/iwluci applications/luci-app-zerotier applications/luci-app-vlmcsd
+          echo "IWLUCI_BRANCH=$FETCHED_BRANCH" >> "$GITHUB_ENV"
           for a in luci-app-zerotier luci-app-vlmcsd; do
             test -d "/tmp/iwluci/applications/$a" || { echo "::error::immortalwrt/luci 里没有 $a"; exit 1; }
             rm -rf "package/$a"
@@ -117,8 +123,15 @@ jobs:
             sed -i 's#include \.\./\.\./luci\.mk#include $(TOPDIR)/feeds/luci/luci.mk#' "package/$a/Makefile"
             grep -n 'luci.mk' "package/$a/Makefile"
           done
+          # vlmcsd 主程序：官方 25.12 的 packages 里没有（日志里有 "dependency on 'vlmcsd', which does not exist" 的警告）
+          fetch_iw packages /tmp/iwpkgs net/vlmcsd utils/vlmcsd
+          VDIR=$(find /tmp/iwpkgs -maxdepth 3 -type d -name vlmcsd -exec test -f '{}/Makefile' ';' -print | head -n1)
+          test -n "$VDIR" || { echo "::error::immortalwrt/packages 里找不到 vlmcsd"; exit 1; }
+          rm -rf package/vlmcsd
+          cp -r "$VDIR" package/vlmcsd
+          echo "vlmcsd 来自 $VDIR（分支 $FETCHED_BRANCH）"
 
-      - name: 去掉与 passwall 重名的官方包，替换 golang，安装 feeds
+      - name: 去掉与 passwall 重名的官方包，安装 feeds，（可选）替换 golang
         working-directory: openwrt
         run: |
           # passwall 依赖包要用它自己仓库里的版本，先删掉官方 packages feed 里同名的
@@ -131,19 +144,22 @@ jobs:
           ./scripts/feeds install -a -f -p passwall_packages
           ./scripts/feeds install -a -f -p passwall_luci
 
-          echo "替换 golang 为 sbwml ${GOLANG_BRANCH}"
-          rm -rf feeds/packages/lang/golang
-          git clone --depth 1 -b "$GOLANG_BRANCH" https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
+          echo "feeds/packages/lang/golang 下的目录："
+          ls feeds/packages/lang/golang/ || true
 
-          # sbwml 的 Makefile 里 PKG_HASH 偶尔和官方源码包对不上：以 go.dev 官方发布的 sha256 为准核对。取不到官方值时保持原样
-          MK=feeds/packages/lang/golang/golang/Makefile
-          if [ -f "$MK" ]; then
-            MAJ=$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$MK" | head -n1 | tr -d ' \r')
-            PAT=$(sed -n 's/^GO_VERSION_PATCH:=//p' "$MK" | head -n1 | tr -d ' \r')
-            OLD=$(sed -n 's/^PKG_HASH:=//p' "$MK" | head -n1 | tr -d ' \r')
-            if [ -n "$MAJ" ] && [ -n "$OLD" ]; then
-              VER="$MAJ${PAT:+.$PAT}"
-              OFF=$(curl -fsSL --retry 3 'https://go.dev/dl/?mode=json&include=all' | GOVER="$VER" python3 -c '
+          if [ -n "$GOLANG_BRANCH" ]; then
+            echo "改用 sbwml 的 golang，分支 ${GOLANG_BRANCH}"
+            rm -rf feeds/packages/lang/golang
+            git clone --depth 1 -b "$GOLANG_BRANCH" https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
+            # sbwml 的 Makefile 里 PKG_HASH 偶尔和官方源码包对不上：以 go.dev 官方发布的 sha256 为准核对。取不到官方值时保持原样
+            MK=feeds/packages/lang/golang/golang/Makefile
+            if [ -f "$MK" ]; then
+              MAJ=$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$MK" | head -n1 | tr -d ' \r')
+              PAT=$(sed -n 's/^GO_VERSION_PATCH:=//p' "$MK" | head -n1 | tr -d ' \r')
+              OLD=$(sed -n 's/^PKG_HASH:=//p' "$MK" | head -n1 | tr -d ' \r')
+              if [ -n "$MAJ" ] && [ -n "$OLD" ]; then
+                VER="$MAJ${PAT:+.$PAT}"
+                OFF=$(curl -fsSL --retry 3 'https://go.dev/dl/?mode=json&include=all' | GOVER="$VER" python3 -c '
           import json, os, sys
           v = "go" + os.environ["GOVER"]
           fn = v + ".src.tar.gz"
@@ -154,13 +170,16 @@ jobs:
                           print(f["sha256"]); sys.exit(0)
           sys.exit(1)
           ' 2>/dev/null) || OFF=""
-              if echo "$OFF" | grep -qE '^[0-9a-f]{64}$'; then
-                if [ "$OFF" = "$OLD" ]; then echo "go$VER 的 PKG_HASH 与官方一致"
-                else echo "go$VER 的 PKG_HASH 与官方不一致，已改为官方值（Makefile=$OLD 官方=$OFF）"; sed -i "s/^PKG_HASH:=.*/PKG_HASH:=$OFF/" "$MK"; fi
-              else
-                echo "没能从 go.dev 取得 go$VER 的官方哈希，保持 Makefile 原样"
+                if echo "$OFF" | grep -qE '^[0-9a-f]{64}$'; then
+                  if [ "$OFF" = "$OLD" ]; then echo "go$VER 的 PKG_HASH 与官方一致"
+                  else echo "go$VER 的 PKG_HASH 与官方不一致，已改为官方值（Makefile=$OLD 官方=$OFF）"; sed -i "s/^PKG_HASH:=.*/PKG_HASH:=$OFF/" "$MK"; fi
+                else
+                  echo "没能从 go.dev 取得 go$VER 的官方哈希，保持 Makefile 原样"
+                fi
               fi
             fi
+          else
+            echo "使用官方 packages 自带的 Go（未替换）"
           fi
 
       - name: 生成 .config 并确认设备和软件包
@@ -172,6 +191,7 @@ jobs:
             echo "CONFIG_TARGET_mediatek=y"
             echo "CONFIG_TARGET_mediatek_filogic=y"
             echo "CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m=y"
+            echo "CONFIG_LUCI_LANG_zh_Hans=y"
             echo "# CONFIG_PACKAGE_dnsmasq is not set"
             echo "CONFIG_PACKAGE_dnsmasq-full=y"
             for p in $(echo $CORE_PKGS $WANT_PKGS $EXTRA | tr ' ' '\n' | awk '!seen[$0]++'); do echo "CONFIG_PACKAGE_${p}=y"; done
@@ -193,8 +213,17 @@ jobs:
             grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config || WANT_MISSING="$WANT_MISSING $p"
           done
           echo "WANT_MISSING=$(echo $WANT_MISSING)" >> "$GITHUB_ENV"
-          if [ -n "$CORE_MISSING" ]; then echo "::error::基础包不存在或被依赖关系剔除：$CORE_MISSING"; exit 1; fi
           [ -z "$WANT_MISSING" ] || echo "::warning::想要的包没有被选中（源里没有）：$WANT_MISSING"
+          if [ -n "$CORE_MISSING" ]; then
+            echo "::error::基础包不存在或被依赖关系剔除：$CORE_MISSING"
+            for p in $CORE_MISSING; do
+              echo "---- 诊断 $p ----"
+              grep -n "PACKAGE_${p}[ =]" .config || echo "  .config 里没有这个符号（被 defconfig 丢弃，或源码里没有它）"
+              grep -rlE "^define Package/${p}$" feeds package 2>/dev/null | head -3 | sed 's/^/  定义位置: /' || true
+            done
+            grep -n "LUCI_LANG" .config || true
+            exit 1
+          fi
 
       - name: 写入首次启动配置（默认 LAN 地址）
         working-directory: openwrt
@@ -217,26 +246,37 @@ jobs:
           make download -j8
           find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
+          # 自动发现 Go 软件包目录（官方可能是 golang1.27 这样带版本号；sbwml 是 golang）
+          GODIR=$(ls -d feeds/packages/lang/golang/golang*/ 2>/dev/null | grep -v bootstrap | sed 's#/$##' | sort -V | tail -n1)
+          test -n "$GODIR" || { echo "::error::找不到 Go 软件包目录"; ls feeds/packages/lang/golang/ || true; exit 1; }
+          GOPKG=$(basename "$GODIR")
+          echo "Go 软件包：$GOPKG（目录 $GODIR）"
           # 单独提前下载 Go 源码：make download 不会下载它，等编译阶段才失败要白等很久
-          if ! make package/feeds/packages/golang/host/download V=s; then
+          if ! make package/feeds/packages/$GOPKG/host/download V=s; then
             echo "::error::Go 源码下载失败。常见原因：该 Go 版本刚发布，镜像还没同步。请隔一两天再试，或换 golang_branch"
-            grep -nE 'PKG_VERSION|GO_VERSION|PKG_HASH|URL|MIRROR' feeds/packages/lang/golang/golang/Makefile | head -30 || true
+            grep -nE 'PKG_VERSION|GO_VERSION|PKG_HASH|URL|MIRROR' "$GODIR/Makefile" | head -30 || true
             exit 1
           fi
           # 预检：各 Go 软件包的 go.mod 要求的最低 Go 版本，不能高于当前 Go
-          MK=feeds/packages/lang/golang/golang/Makefile
-          GOV="$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' $MK | head -n1 | tr -d ' \r')$(p=$(sed -n 's/^GO_VERSION_PATCH:=//p' $MK | head -n1 | tr -d ' \r'); [ -n "$p" ] && echo ".$p")"
-          echo "当前提供的 Go 版本：$GOV"
-          FAIL=0
-          for f in dl/Xray-core-* dl/xray-core-* dl/sing-box-* dl/hysteria-* dl/geoview-* dl/v2ray-plugin-* dl/xray-plugin-*; do
-            [ -f "$f" ] || continue
-            REQ=$(tar -xOf "$f" --wildcards --no-wildcards-match-slash '*/go.mod' 2>/dev/null | sed -n 's/^go \([0-9][0-9.]*\).*/\1/p' | head -n1)
-            [ -n "$REQ" ] || { echo "（读不到 $f 的 go.mod，跳过）"; continue; }
-            TOP=$(printf '%s\n%s\n' "$REQ" "$GOV" | sort -V | tail -n1)
-            if [ "$TOP" != "$GOV" ]; then echo "::error::$(basename $f) 要求 Go >= $REQ，但当前只有 Go $GOV"; FAIL=1
-            else echo "OK  $(basename $f) 要求 Go >= $REQ"; fi
-          done
-          [ "$FAIL" = 0 ] || { echo "::error::请换更新的 golang_branch，已提前终止，避免白白编译"; exit 1; }
+          MK="$GODIR/Makefile"
+          MAJ=$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$MK" | head -n1 | tr -d ' \r')
+          PAT=$(sed -n 's/^GO_VERSION_PATCH:=//p' "$MK" | head -n1 | tr -d ' \r')
+          if [ -z "$MAJ" ]; then
+            echo "（Makefile 里读不到 Go 版本，跳过版本预检）"
+          else
+            GOV="$MAJ${PAT:+.$PAT}"
+            echo "当前提供的 Go 版本：$GOV"
+            FAIL=0
+            for f in dl/Xray-core-* dl/xray-core-* dl/sing-box-* dl/hysteria-* dl/geoview-* dl/v2ray-plugin-* dl/xray-plugin-*; do
+              [ -f "$f" ] || continue
+              REQ=$(tar -xOf "$f" --wildcards --no-wildcards-match-slash '*/go.mod' 2>/dev/null | sed -n 's/^go \([0-9][0-9.]*\).*/\1/p' | head -n1)
+              [ -n "$REQ" ] || { echo "（读不到 $f 的 go.mod，跳过）"; continue; }
+              TOP=$(printf '%s\n%s\n' "$REQ" "$GOV" | sort -V | tail -n1)
+              if [ "$TOP" != "$GOV" ]; then echo "::error::$(basename $f) 要求 Go >= $REQ，但当前只有 Go $GOV"; FAIL=1
+              else echo "OK  $(basename $f) 要求 Go >= $REQ"; fi
+            done
+            [ "$FAIL" = 0 ] || { echo "::error::请换更新的 golang_branch，已提前终止，避免白白编译"; exit 1; }
+          fi
 
       - name: 编译固件
         working-directory: openwrt
