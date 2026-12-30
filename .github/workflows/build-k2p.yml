@@ -163,7 +163,20 @@ jobs:
       - name: 8. 编译固件
         working-directory: openwrt
         run: |
-          make -j$(nproc) || make -j1 V=s
+          make -j$(nproc) || {
+            echo "=== 并行编译失败，开始输出 sing-box 详细报错 ==="
+            make package/passwall-packages/sing-box/compile V=s 2>&1 | tee /tmp/singbox_error.log
+            tail -n 100 /tmp/singbox_error.log
+            exit 1
+          }
+
+      - name: 8b. 失败时上传 sing-box 报错日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: singbox-error-log
+          path: /tmp/singbox_error.log
+          retention-days: 7
 
       - name: 9. 校验体积并整理输出
         run: |
