@@ -14,12 +14,12 @@ on:
       passwall_repo:
         description: 'openwrt-passwall 仓库地址'
         required: true
-        default: 'https://github.com/xiaorouji/openwrt-passwall.git'
+        default: 'https://github.com/Openwrt-Passwall/openwrt-passwall.git'
         type: string
       passwall_packages_repo:
         description: 'openwrt-passwall-packages 仓库地址'
         required: true
-        default: 'https://github.com/xiaorouji/openwrt-passwall-packages.git'
+        default: 'https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git'
         type: string
 
 permissions:
@@ -69,6 +69,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+          rm -rf feeds/packages/net/{xray-core,v2ray-geodata,sing-box,chinadns-ng,dns2socks,hysteria,ipt2socks,microsocks,naiveproxy,shadowsocks-rust,shadowsocksr-libev,simple-obfs,tcping,v2ray-plugin,xray-plugin,geoview,shadow-tls,smartdns} 2>/dev/null || true
           rm -rf package/passwall-packages package/passwall
 
           echo "Checking PassWall repositories..."
