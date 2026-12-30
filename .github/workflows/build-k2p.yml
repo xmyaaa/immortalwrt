@@ -11,12 +11,24 @@ on:
         options:
           - openwrt-24.10
           - openwrt-23.05
+      passwall_repo:
+        description: 'openwrt-passwall 仓库地址'
+        required: true
+        default: 'https://github.com/xiaorouji/openwrt-passwall.git'
+        type: string
+      passwall_packages_repo:
+        description: 'openwrt-passwall-packages 仓库地址'
+        required: true
+        default: 'https://github.com/xiaorouji/openwrt-passwall-packages.git'
+        type: string
 
 permissions:
   contents: write
 
 env:
   TZ: Asia/Shanghai
+  GIT_TERMINAL_PROMPT: '0'
+  GCM_INTERACTIVE: 'never'
 
 jobs:
   build:
@@ -50,18 +62,22 @@ jobs:
           git clone --depth 1 -b "${{ inputs.repo_branch }}" \
             https://github.com/immortalwrt/immortalwrt.git openwrt
 
-      - name: 4. 拉取基础 feeds 与 PassWall 源码（直克隆进 package 规避 feeds/passwall 缺失）
+      - name: 4. 拉取基础 feeds 与 PassWall 源码（非交互校验）
         working-directory: openwrt
         run: |
-          set -e
+          set -euo pipefail
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
           rm -rf package/passwall-packages package/passwall
-          git clone --depth 1 https://github.com/xiaorouji/openwrt-passwall-packages.git package/passwall-packages
-          git clone --depth 1 https://github.com/xiaorouji/openwrt-passwall.git package/passwall
 
-          # 清理可能与内置/主源冲突的重复包名（若存在）
+          echo "Checking PassWall repositories..."
+          git ls-remote "${{ inputs.passwall_packages_repo }}" HEAD >/dev/null
+          git ls-remote "${{ inputs.passwall_repo }}" HEAD >/dev/null
+
+          git clone --depth 1 "${{ inputs.passwall_packages_repo }}" package/passwall-packages
+          git clone --depth 1 "${{ inputs.passwall_repo }}" package/passwall
+
           ls -la package/passwall package/passwall-packages
 
       - name: 5. 生成并校验 K2P 配置 (.config)
