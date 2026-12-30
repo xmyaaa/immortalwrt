@@ -154,25 +154,28 @@ jobs:
           EOF
           chmod +x files/etc/uci-defaults/99-custom-k2p
 
-      - name: 7. 仅下载 sing-box 及其依赖源码
+      - name: 7. 仅下载 sing-box 及其依赖源码（串行排错）
         working-directory: openwrt
         run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/debug_logs"
           make tools/download -j$(nproc)
-          make toolchain/download -j$(nproc)
-          make package/passwall-packages/sing-box/download V=s
+          make toolchain/download -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug_logs/toolchain_download.log"
+          make package/passwall-packages/sing-box/download V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug_logs/singbox_download.log"
 
       - name: 8. 仅编译 sing-box 单包（调试模式）
         working-directory: openwrt
         run: |
           set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/debug_logs"
           make tools/compile -j$(nproc)
           make toolchain/compile -j$(nproc)
-          make package/passwall-packages/sing-box/compile V=s 2>&1 | tee "$GITHUB_WORKSPACE/singbox_error.log"
+          make package/passwall-packages/sing-box/compile V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug_logs/singbox_error.log"
 
-      - name: 8b. 上传 sing-box 日志（无论成功或失败）
+      - name: 8b. 上传调试日志（无论成功或失败）
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: singbox-error-log
-          path: singbox_error.log
+          path: debug_logs/
           retention-days: 7
