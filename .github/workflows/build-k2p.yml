@@ -53,11 +53,23 @@ jobs:
       - name: 4. 添加 PassWall 软件包源并更新 feeds
         working-directory: openwrt
         run: |
-          cat << 'EOF' >> feeds.conf.default
-          src-git passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git;main
-          src-git passwall https://github.com/xiaorouji/openwrt-passwall.git;main
-          EOF
+          set -e
+          grep -q "passwall_packages" feeds.conf.default || \
+            printf '\nsrc-git passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git;main\n' >> feeds.conf.default
+          grep -q " src-git passwall " feeds.conf.default || grep -q "^src-git passwall " feeds.conf.default || \
+            printf 'src-git passwall https://github.com/xiaorouji/openwrt-passwall.git;main\n' >> feeds.conf.default
+
           ./scripts/feeds update -a
+
+          if [ ! -d "feeds/passwall" ]; then
+            echo "feeds/passwall missing, retrying update/clone..."
+            ./scripts/feeds update -f passwall_packages || true
+            ./scripts/feeds update -f passwall || true
+          fi
+
+          ls -la feeds/
+          test -d "feeds/passwall"
+
           ./scripts/feeds install -a -p passwall_packages || true
           ./scripts/feeds install -a -p passwall
           ./scripts/feeds install -a
@@ -119,54 +131,4 @@ jobs:
           done
 
           make defconfig
-          sed -i 's/^CONFIG_PACKAGE_dnsmasq=y/# CONFIG_PACKAGE_dnsmasq is not set/' .config
-          make defconfig
-
-          grep -E "phicomm_k2p|passwall|sing-box|wireguard|ddns|zram-swap|dnsmasq-full" .config | sort -u
-
-      - name: 6. 写入首次启动防爆脚本
-        working-directory: openwrt
-        run: |
-          mkdir -p files/etc/uci-defaults
-          cat << 'EOF' > files/etc/uci-defaults/99-custom-k2p
-          if ! grep -q "GOMEMLIMIT" /etc/profile 2>/dev/null; then
-            echo "export GOMEMLIMIT=45MiB" >> /etc/profile
-          fi
-          exit 0
-          EOF
-          chmod +x files/etc/uci-defaults/99-custom-k2p
-
-      - name: 7. 下载源码依赖包
-        working-directory: openwrt
-        run: |
-          make download -j$(nproc)
-          find dl -size -1024c -exec ls -l {} \; -delete
-
-      - name: 8. 编译固件
-        working-directory: openwrt
-        run: |
-          make -j$(nproc) || make -j1 V=s
-
-      - name: 9. 校验体积并整理输出
-        run: |
-          mkdir -p output
-          find openwrt/bin/targets/ramips/mt7621/ -maxdepth 2 -type f -name "*phicomm_k2p*sysupgrade*.bin" -exec cp -v {} output/ \;
-          cp -v openwrt/bin/targets/ramips/mt7621/sha256sums output/ 2>/dev/null || true
-          ls -lh output/
-
-          test -n "$(ls -A output/*sysupgrade*.bin 2>/dev/null)"
-          for f in output/*sysupgrade*.bin; do
-            sz=$(stat -c%s "$f")
-            echo "$f -> $sz bytes"
-            if [ "$sz" -ge 16777216 ]; then
-              echo "ERROR: Firmware exceeds 16MB flash limit"
-              exit 1
-            fi
-          done
-
-      - name: 10. 上传构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: k2p-immortalwrt-firmware
-          path: output/
-          retention-days: 14
+          sed -i 's/^CONFIG_PACKAGE_
