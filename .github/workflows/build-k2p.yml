@@ -1,4 +1,4 @@
-name: Build K2P ImmortalWrt (Debug sing-box Only)
+name: Build K2P ImmortalWrt (PassWall + sing-box + WireGuard + DDNS)
 
 on:
   workflow_dispatch:
@@ -154,28 +154,37 @@ jobs:
           EOF
           chmod +x files/etc/uci-defaults/99-custom-k2p
 
-      - name: 7. 仅下载 sing-box 及其依赖源码（串行排错）
+      - name: 7. 下载源码依赖包
         working-directory: openwrt
         run: |
-          set -o pipefail
-          mkdir -p "$GITHUB_WORKSPACE/debug_logs"
-          make tools/download -j$(nproc)
-          make toolchain/download -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug_logs/toolchain_download.log"
-          make package/passwall-packages/sing-box/download V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug_logs/singbox_download.log"
+          make download -j$(nproc)
+          find dl -size -1024c -exec ls -l {} \; -delete
 
-      - name: 8. 仅编译 sing-box 单包（调试模式）
+      - name: 8. 编译固件
         working-directory: openwrt
         run: |
-          set -o pipefail
-          mkdir -p "$GITHUB_WORKSPACE/debug_logs"
-          make tools/compile -j$(nproc)
-          make toolchain/compile -j$(nproc)
-          make package/passwall-packages/sing-box/compile V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug_logs/singbox_error.log"
+          make -j$(nproc) || make -j1 V=s
 
-      - name: 8b. 上传调试日志（无论成功或失败）
-        if: always()
+      - name: 9. 校验体积并整理输出
+        run: |
+          mkdir -p output
+          find openwrt/bin/targets/ramips/mt7621/ -maxdepth 2 -type f -name "*phicomm_k2p*sysupgrade*.bin" -exec cp -v {} output/ \;
+          cp -v openwrt/bin/targets/ramips/mt7621/sha256sums output/ 2>/dev/null || true
+          ls -lh output/
+
+          test -n "$(ls -A output/*sysupgrade*.bin 2>/dev/null)"
+          for f in output/*sysupgrade*.bin; do
+            sz=$(stat -c%s "$f")
+            echo "$f -> $sz bytes"
+            if [ "$sz" -ge 16777216 ]; then
+              echo "ERROR: Firmware exceeds 16MB flash limit"
+              exit 1
+            fi
+          done
+
+      - name: 10. 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: singbox-error-log
-          path: debug_logs/
-          retention-days: 7
+          name: k2p-immortalwrt-firmware
+          path: output/
+          retention-days: 14
