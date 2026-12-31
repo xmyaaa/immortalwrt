@@ -253,6 +253,7 @@ jobs:
           test -n "$GODIR" || { echo "::error::找不到 Go 软件包目录"; ls feeds/packages/lang/golang/ || true; exit 1; }
           GOPKG=$(basename "$GODIR")
           echo "Go 软件包：$GOPKG（目录 $GODIR）"
+          ./scripts/feeds install -p packages "$GOPKG" # 改动说明：只找目录不会创建 package/feeds 链接；先安装该 Go 包，make 的 host/download 目标才存在。
           # 单独提前下载 Go 源码：make download 不会下载它，等编译阶段才失败要白等很久
           if ! make package/feeds/packages/$GOPKG/host/download V=s; then
             echo "::error::Go 源码下载失败。常见原因：该 Go 版本刚发布，镜像还没同步。请隔一两天再试，或换 golang_branch"
