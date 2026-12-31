@@ -55,13 +55,14 @@ env:
     luci-app-passwall luci-i18n-passwall-zh-cn
     luci-proto-ipv6 odhcp6c odhcpd-ipv6only
     luci-app-samba4 luci-i18n-samba4-zh-cn
-    v2ray-geosite v2ray-geoip simple-obfs-client
+    v2ray-geosite v2ray-geoip 
     xray-core sing-box autocore automount ntfs3-mount
     bridger kmod-nft-fullcone wpad-openssl geoview
 
   # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
   EXCLUDE_PKGS: >-
     shadowsocksr-libev-ssr-redir V2ray_Plugin
+    shadowsocks-rust-sslocal simple-obfs-client shadowsocks-rust-ssserver
   # passwall 里和上面对应的开关名（按 passwall 源码常见写法，未验证；写错不会报错，摘要会如实显示包有没有进固件）
   EXCLUDE_FLAGS: "ShadowsocksR_Libev_Client"
 
