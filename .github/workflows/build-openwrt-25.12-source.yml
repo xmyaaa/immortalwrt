@@ -31,7 +31,7 @@ env:
   LAN_IP: "192.168.10.1"
   GOLANG_BRANCH: ${{ inputs.golang_branch || '' }}
 
-  # 基础包：缺任何一个就让编译失败
+  # 基础包：缺任何一个就让编译失败；改动说明：GNU tar 不再列为强制包，运行时使用系统 BusyBox tar applet，避免缺少 GNU tar 配置符号阻断构建。
   CORE_PKGS: >-
     luci luci-i18n-base-zh-cn
     luci-i18n-firewall-zh-cn
@@ -42,7 +42,7 @@ env:
     luci-i18n-package-manager-zh-cn
     luci-proto-wireguard kmod-wireguard wireguard-tools
     kmod-nft-tproxy kmod-nft-socket kmod-tun
-    ca-bundle curl unzip tar
+    ca-bundle curl unzip
     block-mount kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
     kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
     e2fsprogs f2fsck mkf2fs
@@ -145,11 +145,7 @@ jobs:
           ./scripts/feeds install $CORE_PKGS $WANT_PKGS ${EXTRA:-}
           ./scripts/feeds install -f -p passwall_packages $CORE_PKGS $WANT_PKGS ${EXTRA:-}
           ./scripts/feeds install -f -p passwall_luci $CORE_PKGS $WANT_PKGS ${EXTRA:-}
-          # 改动说明：上一组命令改为按请求安装包及其依赖，避免全量 feed 中无关包的 Kconfig 自依赖进入配置树。
-          ./scripts/feeds install -f -p packages tar
-          test -f package/feeds/packages/tar/Makefile || { echo "::error::无法从 packages feed 安装 GNU tar"; exit 1; }
-          # 改动说明：强制使用官方 packages feed 的 GNU tar 定义，并检查 Makefile 已链接，确保 defconfig 能识别 CONFIG_PACKAGE_tar。
-
+          # 改动说明：上一组命令按需安装包及其递归依赖；不再强制安装或预检 GNU tar，固件使用默认 BusyBox tar applet。
           echo "feeds/packages/lang/golang 下的目录："
           ls feeds/packages/lang/golang/ || true
 
