@@ -50,6 +50,8 @@ env:
     autocore
     automount
     ntfs3-mount
+    default-settings-chn
+    default-settings
     kmod-nft-fullcone
 
   # 想要的包：缺哪个会在摘要里列出，不会悄悄丢掉
