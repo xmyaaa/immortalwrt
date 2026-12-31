@@ -141,6 +141,9 @@ jobs:
             rm -rf feeds/packages/net/$p feeds/packages/utils/$p
           done
           ./scripts/feeds install -a
+          ./scripts/feeds install -f -p packages tar
+          test -f package/feeds/packages/tar/Makefile || { echo "::error::无法从 packages feed 安装 GNU tar"; exit 1; }
+          # 改动说明：批量安装后显式强制安装并验证 GNU tar，确保 CONFIG_PACKAGE_tar 在生成配置前可用。
           ./scripts/feeds install -a -f -p passwall_packages
           ./scripts/feeds install -a -f -p passwall_luci
 
