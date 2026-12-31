@@ -14,8 +14,8 @@ on:
         default: ""
         required: false
       golang_branch:
-        description: "留空 = 使用官方 packages 自带的 Go（从日志里的警告推断官方 25.12.7 已带 golang1.27）；填分支名（如 27.x）= 改用 sbwml 的 golang"
-        default: ""
+        description: "sbwml golang 分支（新版 xray/sing-box 需要较新的 Go，默认 27.x）"
+        default: "27.x"
         required: false
       release:
         description: "发布到 Release（仓库公开则人人可下载）并清理旧 Release"
