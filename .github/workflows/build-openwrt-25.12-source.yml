@@ -46,7 +46,7 @@ env:
     ca-bundle curl unzip
     block-mount kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
     kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
-    e2fsprogs f2fsck mkf2fs
+    e2fsprogs f2fsck mkf2fs wpad-basic-mbedtls
     mt7981-wo-firmware
 
   # 想要的包：缺哪个会在摘要里列出，不会悄悄丢掉
@@ -57,20 +57,20 @@ env:
     luci-proto-ipv6 odhcp6c odhcpd-ipv6only
     luci-app-samba4 luci-i18n-samba4-zh-cn
     v2ray-geosite v2ray-geoip
-    xray-core sing-box  
-    bridger geoview
+    xray-core sing-box
+    geoview
 
   # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
   EXCLUDE_PKGS: >-
     shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
     shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
     shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
-    v2ray-plugin simple-obfs simple-obfs-client
+    v2ray-plugin simple-obfs simple-obfs-client wpad-basic-mbedtls
   # PassWall 组件开关；改动说明：移除当前源码中不存在的 Shadowsocks_Libev_Client/Server 配置项。
   EXCLUDE_FLAGS: >-
     ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server
     Shadowsocks_Rust_Client Shadowsocks_Rust_Server
-    V2ray_Plugin Simple_Obfs
+    V2ray_Plugin Simple_Obfs wpad-basic-mbedtls
 
 jobs:
   build:
