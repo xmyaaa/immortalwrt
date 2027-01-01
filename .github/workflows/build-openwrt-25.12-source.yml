@@ -66,11 +66,10 @@ env:
     shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
     shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
     v2ray-plugin simple-obfs simple-obfs-client
-  # passwall 里和上面对应的开关名（按 passwall 源码常见写法，未验证；写错不会报错，摘要会如实显示包有没有进固件）
+  # PassWall 组件开关；改动说明：移除当前源码中不存在的 Shadowsocks_Libev_Client/Server 配置项。
   EXCLUDE_FLAGS: >-
     ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server
     Shadowsocks_Rust_Client Shadowsocks_Rust_Server
-    Shadowsocks_Libev_Client Shadowsocks_Libev_Server
     V2ray_Plugin Simple_Obfs
 
 jobs:
