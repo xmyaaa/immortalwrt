@@ -30,6 +30,8 @@ env:
   REPO_URL: "https://github.com/openwrt/openwrt"
   LAN_IP: "192.168.10.1"
   GOLANG_BRANCH: ${{ inputs.golang_branch || '' }}
+  GOCACHE: ${{ github.workspace }}/.cache/go-build # 改动说明：将 Go 编译缓存放在工作区固定路径，便于 GitHub Actions 跨运行恢复。
+  GOMODCACHE: ${{ github.workspace }}/.cache/go-mod # 改动说明：持久化 Go 模块下载缓存，避免每次编译重复下载依赖。
 
   # 基础包：缺任何一个就让编译失败；改动说明：GNU tar 不再列为强制包，运行时使用系统 BusyBox tar applet，避免缺少 GNU tar 配置符号阻断构建。
   CORE_PKGS: >-
@@ -85,6 +87,24 @@ jobs:
           echo "使用标签: $TAG"
           echo "OPENWRT_TAG=$TAG" >> "$GITHUB_ENV"
           git clone --depth 1 --branch "$TAG" "$REPO_URL" openwrt
+
+      - name: 恢复 ccache 编译缓存
+        uses: actions/cache/restore@v4 # 改动说明：编译前恢复 OpenWrt 的 ccache 目录以复用上次编译结果。
+        with:
+          path: openwrt/.ccache # 改动说明：OpenWrt 在启用 CONFIG_CCACHE 后默认将 ccache 写入源码树的 .ccache。
+          key: openwrt-25.12-${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }} # 改动说明：每次运行使用新键，避免不可变缓存键阻止保存更新后的缓存。
+          restore-keys: | # 改动说明：未命中本次唯一键时，回退到该 workflow 在同一 runner OS 上最近的 ccache。
+            openwrt-25.12-${{ runner.os }}-ccache-
+
+      - name: 恢复 Go 编译与模块缓存
+        uses: actions/cache/restore@v4 # 改动说明：跨工作流运行恢复 Go build cache 和 module cache。
+        with:
+          path: | # 改动说明：恢复由 GOCACHE 与 GOMODCACHE 环境变量指定的两类 Go 缓存。
+            .cache/go-build
+            .cache/go-mod
+          key: openwrt-25.12-${{ runner.os }}-go-${{ inputs.golang_branch || 'official' }}-${{ github.run_id }}-${{ github.run_attempt }} # 改动说明：按 Go 分支隔离缓存并为每次运行生成唯一保存键。
+          restore-keys: | # 改动说明：仅恢复相同 Go 分支的 Go 缓存，避免不同工具链缓存互相污染。
+            openwrt-25.12-${{ runner.os }}-go-${{ inputs.golang_branch || 'official' }}-
 
       - name: 加入 passwall 软件源并更新 feeds
         working-directory: openwrt
@@ -191,6 +211,8 @@ jobs:
           EXTRA: ${{ inputs.extra_pkgs }}
         run: |
           {
+            echo "CONFIG_DEVEL=y" # 改动说明：开启开发者配置菜单，使 CONFIG_CCACHE 在 Kconfig 中可用。
+            echo "CONFIG_CCACHE=y" # 改动说明：启用 OpenWrt host/target 编译器的 ccache。
             echo "CONFIG_TARGET_mediatek=y"
             echo "CONFIG_TARGET_mediatek_filogic=y"
             echo "CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m=y"
@@ -202,6 +224,10 @@ jobs:
             for f in $EXCLUDE_FLAGS; do echo "# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_${f} is not set"; done
           } > .config
           make defconfig
+          echo "::group::defconfig 后的完整 .config 实时检查" # 改动说明：在 Actions 日志中展开最终配置，便于检查哪些选项被 Kconfig 保留或剔除。
+          cat .config # 改动说明：完整打印 make defconfig 生成的最终配置，而不是只展示输入模板。
+          echo "::endgroup::" # 改动说明：折叠配置日志，避免大量 .config 内容干扰其他构建输出。
+          grep -q '^CONFIG_CCACHE=y$' .config || { echo "::error::ccache 未在最终 .config 中启用"; exit 1; } # 改动说明：缓存未生效时立即报错，避免误以为编译已使用 ccache。
           if ! grep -q '^CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m=y' .config; then
             echo "::error::cmcc_rax3000m 设备没有被选中，可能是该版本改了设备名"
             grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)' .config || true
@@ -285,8 +311,30 @@ jobs:
       - name: 编译固件
         working-directory: openwrt
         run: |
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -M 3G # 改动说明：明确对 OpenWrt 持久化目录设置 3 GiB 上限，避免误限 runner 默认缓存。
           echo "$(nproc) 线程编译"
           make -j$(nproc) || make -j1 || make -j1 V=s
+
+      - name: 查看 ccache 命中统计
+        if: always() && !cancelled() # 改动说明：显示缓存恢复和编译后的命中情况，即使编译失败也能诊断缓存是否生效。
+        working-directory: openwrt
+        run: CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s # 改动说明：读取与 OpenWrt 实际编译相同目录的统计数据。
+
+      - name: 保存 ccache 编译缓存
+        if: always() && !cancelled() # 改动说明：即使固件编译失败也保留已成功编译的对象，下次运行可继续复用。
+        uses: actions/cache/save@v4 # 改动说明：保存更新后的 OpenWrt ccache 目录供后续手动运行恢复。
+        with:
+          path: openwrt/.ccache # 改动说明：与 ccache 恢复步骤使用同一路径。
+          key: openwrt-25.12-${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }} # 改动说明：保存到本次运行对应的唯一缓存键。
+
+      - name: 保存 Go 编译与模块缓存
+        if: always() && !cancelled() # 改动说明：即使后续固件步骤失败，也保存已生成的 Go 缓存。
+        uses: actions/cache/save@v4 # 改动说明：保存 Go build cache 和下载模块供下次运行重用。
+        with:
+          path: | # 改动说明：保存 GOCACHE 与 GOMODCACHE 指定的本地持久化目录。
+            .cache/go-build
+            .cache/go-mod
+          key: openwrt-25.12-${{ runner.os }}-go-${{ inputs.golang_branch || 'official' }}-${{ github.run_id }}-${{ github.run_attempt }} # 改动说明：按 Go 分支隔离并与恢复步骤的键保持一致。
 
       - name: 校验产物与包清单
         working-directory: openwrt
