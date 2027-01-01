@@ -46,7 +46,7 @@ env:
     ca-bundle curl unzip
     block-mount kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
     kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
-    e2fsprogs f2fsck mkf2fs tar zstd xz xz-utils
+    e2fsprogs f2fsck mkf2fs tar zstd xz xz-utils htop tcpdump
     mt7981-wo-firmware
 
   # 想要的包：缺哪个会在摘要里列出，不会悄悄丢掉
