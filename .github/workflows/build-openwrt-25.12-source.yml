@@ -70,7 +70,7 @@ env:
   EXCLUDE_FLAGS: >-
     ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server
     Shadowsocks_Rust_Client Shadowsocks_Rust_Server
-    V2ray_Plugin Simple_Obfs wpad-basic-mbedtls
+    V2ray_Plugin Simple_Obfs
 
 jobs:
   build:
