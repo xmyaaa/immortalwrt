@@ -58,7 +58,7 @@ env:
     xray-core sing-box  
     bridger geoview
 
-    # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
+  # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
   EXCLUDE_PKGS: >-
     shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
     shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
