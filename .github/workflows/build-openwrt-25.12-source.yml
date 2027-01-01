@@ -14,8 +14,8 @@ on:
         default: ""
         required: false
       golang_branch:
-        description: "留空 = 使用官方 packages 自带的 Go（从日志里的警告推断官方 25.12.7 已带 golang1.27）；填分支名（如 27.x）= 改用 sbwml 的 golang"
-        default: ""
+        description: "sbwml golang 分支（新版 xray/sing-box 需要较新的 Go，默认 27.x）"
+        default: "27.x"
         required: false
       release:
         description: "发布到 Release（仓库公开则人人可下载）并清理旧 Release"
@@ -40,7 +40,6 @@ env:
     luci-app-ttyd luci-i18n-ttyd-zh-cn
     luci-app-ddns luci-i18n-ddns-zh-cn
     luci-app-upnp luci-i18n-upnp-zh-cn
-    luci-i18n-firewall-zh-cn
     luci-i18n-package-manager-zh-cn
     luci-proto-wireguard kmod-wireguard wireguard-tools
     kmod-nft-tproxy kmod-nft-socket kmod-tun
@@ -57,13 +56,22 @@ env:
     luci-app-passwall luci-i18n-passwall-zh-cn
     luci-proto-ipv6 odhcp6c odhcpd-ipv6only
     luci-app-samba4 luci-i18n-samba4-zh-cn
-    v2ray-geosite v2ray-geoip simple-obfs-client
+    v2ray-geosite v2ray-geoip
+    xray-core sing-box  
+    bridger geoview
 
   # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
   EXCLUDE_PKGS: >-
-    shadowsocksr-libev-ssr-redir
+    shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
+    shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
+    shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
+    v2ray-plugin simple-obfs simple-obfs-client
   # passwall 里和上面对应的开关名（按 passwall 源码常见写法，未验证；写错不会报错，摘要会如实显示包有没有进固件）
-  EXCLUDE_FLAGS: "ShadowsocksR_Libev_Client"
+  EXCLUDE_FLAGS: >-
+    ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server
+    Shadowsocks_Rust_Client Shadowsocks_Rust_Server
+    Shadowsocks_Libev_Client Shadowsocks_Libev_Server
+    V2ray_Plugin Simple_Obfs
 
 jobs:
   build:
