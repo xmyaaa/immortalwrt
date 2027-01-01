@@ -58,12 +58,18 @@ env:
     xray-core sing-box  
     bridger geoview
 
-  # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
+    # 不需要的包：写进配置里排除；若仍被依赖带入，只在摘要里提醒
   EXCLUDE_PKGS: >-
-    shadowsocksr-libev-ssr-redir v2ray-plugin
-    shadowsocks-rust-sslocal simple-obfs-client shadowsocks-rust-ssserver
+    shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
+    shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
+    shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
+    v2ray-plugin simple-obfs simple-obfs-client
   # passwall 里和上面对应的开关名（按 passwall 源码常见写法，未验证；写错不会报错，摘要会如实显示包有没有进固件）
-  EXCLUDE_FLAGS: "ShadowsocksR_Libev_Client"
+  EXCLUDE_FLAGS: >-
+    ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server
+    Shadowsocks_Rust_Client Shadowsocks_Rust_Server
+    Shadowsocks_Libev_Client Shadowsocks_Libev_Server
+    V2ray_Plugin Simple_Obfs
 
 jobs:
   build:
