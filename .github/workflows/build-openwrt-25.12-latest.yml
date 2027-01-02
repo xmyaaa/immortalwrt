@@ -1,6 +1,6 @@
-name: OpenWrt-25.12-latest-imagebuilder-rax3000m
+name: openwrt-25.12-latest-imagebuilder-rax3000m
 
-# 本工作流自动选择 ImmortalWrt 25.12 系列里「最新且带 filogic ImageBuilder」的版本。
+# 本工作流自动选择原版 OpenWrt 25.12 系列里「最新且带 filogic ImageBuilder」的版本。
 # 固件是 OpenWrt U-Boot 布局的 .itb（UBI 里是 fit 卷，设备树无 NMBM），只适合已换成官方 U-Boot 的路由器。
 
 on:
@@ -26,14 +26,13 @@ env:
   SERIES: "25.12"
   LAN_IP: "192.168.10.1"
 
-  # 基础包：缺任何一个就让编译失败
+  # 基础包（已移除原版 OpenWrt 不存在的 mt7981-wo-firmware 及重复包名）：缺任何一个就让编译失败
   CORE_PKGS: >-
     luci luci-i18n-base-zh-cn
     luci-i18n-firewall-zh-cn
     luci-app-ttyd luci-i18n-ttyd-zh-cn
     luci-app-ddns luci-i18n-ddns-zh-cn
     luci-app-upnp luci-i18n-upnp-zh-cn
-    luci-i18n-firewall-zh-cn
     luci-i18n-package-manager-zh-cn
     luci-proto-wireguard kmod-wireguard wireguard-tools
     kmod-nft-tproxy kmod-nft-socket kmod-tun
@@ -41,20 +40,25 @@ env:
     block-mount kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
     kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
     e2fsprogs f2fsck mkf2fs
-    mt7981-wo-firmware
 
-  # 想要的包：缺哪个会自动剔除并在摘要里列出，不会悄悄丢掉
+  # 想要的包（含官方源包 + 第三方 PassWall / ImmortalWrt 源补充包）：缺哪个会自动剔除并在摘要里列出
   WANT_PKGS: >-
     luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
     zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
     luci-app-passwall luci-i18n-passwall-zh-cn
     luci-proto-ipv6 odhcp6c odhcpd-ipv6only
     luci-app-samba4 luci-i18n-samba4-zh-cn
-    v2ray-geosite v2ray-geoip simple-obfs-client
+    v2ray-geosite v2ray-geoip
 
   # 不需要的包：先尝试排除；排除失败或导致编译失败时，自动退回「不排除」并在摘要里提醒
   EXCLUDE_PKGS: >-
-    shadowsocksr-libev-ssr-redir 
+    shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
+    shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
+    shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
+    v2ray-plugin simple-obfs simple-obfs-client
+
+  # PassWall 组件开关说明（注：ImageBuilder 仅打包预编译包，不执行 Kconfig 编译开关，保留作记录说明）
+  # EXCLUDE_FLAGS: ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server Shadowsocks_Rust_Client Shadowsocks_Rust_Server V2ray_Plugin Simple_Obfs
 
 jobs:
   build:
@@ -63,9 +67,9 @@ jobs:
       - name: 安装依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential zstd wget curl python3 gawk file rsync xz-utils
+          sudo apt-get install -y build-essential zstd wget curl python3 gawk file rsync xz-utils jq
 
-      - name: 自动选择 25.12 系列最新版本，下载并校验 ImageBuilder
+      - name: 自动选择原版 OpenWrt 25.12 系列最新版本，下载并校验 ImageBuilder
         run: |
           ROOT="https://downloads.openwrt.org/releases"
           SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
@@ -81,10 +85,58 @@ jobs:
           test -n "$FILE" || { echo "::error::在 $BASE 找不到 ImageBuilder 文件"; exit 1; }
           wget -q "$BASE/$FILE"
           wget -q "$BASE/sha256sums"
-          sha256sum -c sha256sums --ignore-missing
+          grep "$FILE" sha256sums | sha256sum -c -
           tar -xf "$FILE"
-          rm -f "$FILE"
+          rm -f "$FILE" sha256sums
           mv openwrt-imagebuilder-*/ ib
+          wget -q "$BASE/config.buildinfo" -O ib/config.buildinfo || true
+
+      - name: 注入第三方软件源与补充包（PassWall 25.12 源 + vlmcsd）
+        working-directory: ib
+        run: |
+          mkdir -p packages keys files/etc/apk/keys files/etc/apk/repositories.d
+          ARCH="aarch64_cortex-a53"
+
+          # 1. 添加 openwrt-passwall-build 25.12 官方 APK 软件源与公钥（提供 luci-app-passwall、v2ray-geosite/geoip 等）
+          PW_BASE="https://master.dl.sourceforge.net/project/openwrt-passwall-build"
+          if curl -fsSL "$PW_BASE/apk.pub" -o keys/passwall.pem; then
+            cp keys/passwall.pem files/etc/apk/keys/passwall.pem
+            if [ -f repositories ]; then
+              cat << EOF >> repositories
+          $PW_BASE/releases/packages-25.12/$ARCH/passwall_packages/packages.adb
+          $PW_BASE/releases/packages-25.12/$ARCH/passwall_luci/packages.adb
+          $PW_BASE/releases/packages-25.12/$ARCH/passwall2/packages.adb
+          EOF
+            fi
+            cat << EOF > files/etc/apk/repositories.d/passwall.list
+          $PW_BASE/releases/packages-25.12/$ARCH/passwall_packages/packages.adb
+          $PW_BASE/releases/packages-25.12/$ARCH/passwall_luci/packages.adb
+          EOF
+          else
+            echo "::warning::无法获取 PassWall APK 公钥，尝试从 GitHub Releases 下载"
+          fi
+
+          # 2. 兜底从 GitHub Releases 下载最新版 PassWall APK 包放入本地 packages/ 目录（保持原始文件名，严禁改名）
+          PW_JSON=$(curl -fsSL "https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall/releases/latest" || true)
+          if [ -n "$PW_JSON" ]; then
+            echo "$PW_JSON" | jq -r '.assets[].browser_download_url' | grep -E 'luci-(app-passwall|i18n-passwall-zh-cn).*\.apk$' | while read -r url; do
+              [ -n "$url" ] && wget -q -P packages/ "$url" || true
+            done
+          fi
+
+          # 3. 从 ImmortalWrt 25.12 软件源下载原版 OpenWrt 缺失的 vlmcsd 系列 APK 包放入本地 packages/
+          IMM_BASE="https://downloads.immortalwrt.org/releases/packages-25.12/$ARCH"
+          for sub in packages luci; do
+            IDX=$(curl -fsSL "$IMM_BASE/$sub/" || true)
+            for pkg in vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn; do
+              FN=$(echo "$IDX" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
+              if [ -n "$FN" ]; then
+                echo "下载补充包: $FN"
+                wget -q -P packages/ "$IMM_BASE/$sub/$FN" || true
+              fi
+            done
+          done
+          ls -lh packages/ || true
 
       - name: 确认 profile 存在
         working-directory: ib
@@ -127,17 +179,17 @@ jobs:
           REMOVED_ALL=""
           build() { make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"; }
 
-          # 从日志里找「请求的包不存在」：兼容 apk 与 opkg 两种报错格式。
-          # 注意：不能把 opkg 的 "Cannot install package X" 也当作缺包，那也可能是依赖冲突，会误删 passwall。
+          # 从日志里找「请求的包不存在」：兼容 apk（多种格式）与 opkg 报错格式。
           find_missing() {
             { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}' || true
+              grep -oE 'ERROR: [A-Za-z0-9._+-]+: no such package' "$1" | sed -E 's/^ERROR: ([^:]+):.*/\1/' || true
               grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//" || true
             } | sort -u | tr '\n' ' ' || true
           }
 
           USE_EXCL=1
           FAILED=1
-          for attempt in 1 2 3; do
+          for attempt in $(seq 1 12); do
             ARGS="$BASE_ARGS $CORE_PKGS $WANT"
             [ "$USE_EXCL" = 1 ] && ARGS="$ARGS $EXCL"
             echo "===== 第 $attempt 次尝试（排除=$USE_EXCL）====="
@@ -181,13 +233,18 @@ jobs:
           PROFILE: ${{ inputs.profile }}
         run: |
           OUT=bin/targets/mediatek/filogic
+          if [ -s config.buildinfo ]; then
+            cp config.buildinfo "$OUT/config.buildinfo"
+          elif [ -s .config ]; then
+            cp .config "$OUT/config.buildinfo"
+          fi
           ls -lh $OUT
-          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.*)
+          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.* | head -n1)
           test -s "$IMG"
           (cd $OUT && sha256sum "$(basename "$IMG")" | tee image.sha256)
           MAN=$(ls $OUT/*.manifest | head -n1)
           {
-            echo "## 固件校验（ImmortalWrt ${RESOLVED_VER}）"
+            echo "## 固件校验（OpenWrt ${RESOLVED_VER}）"
             echo "固件文件：$(basename "$IMG")，大小 $(stat -c %s "$IMG") 字节"
             echo "默认 LAN 地址：${LAN_IP}（首次启动时由 uci-defaults 写入）"
             echo
@@ -196,8 +253,12 @@ jobs:
             echo "### 已写进固件（含版本号）"
             for p in $CORE_PKGS $FINAL_WANT; do grep "^$p - " "$MAN" | sed 's/^/- /'; done
             echo
-            echo "### 想要的包：**源里没有，已剔除**"
-            for p in ${MISSING_WANT:-}; do echo "- $p"; done
+            echo "### 想要的包：**源里没有或依赖不兼容，已剔除**"
+            if [ -n "${MISSING_WANT:-}" ]; then
+              for p in $MISSING_WANT; do echo "- $p"; done
+            else
+              echo "- 无"
+            fi
             echo
             echo "### 排除的包"
             if [ "${EXCL_REVERTED:-0}" = 1 ]; then
@@ -209,13 +270,13 @@ jobs:
             for p in $EXCLUDE_PKGS; do
               if grep -q "^$p - " "$MAN"; then echo "  - $p"; FOUND=1; fi
             done
-            [ "$FOUND" = 1 ] || echo "  - 无（四个都不在固件里）"
+            [ "$FOUND" = 1 ] || echo "  - 无（均不在固件里）"
           } | tee final-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传固件
         uses: actions/upload-artifact@v4
         with:
-          name: rax3000m-immortalwrt-25.12-latest-${{ inputs.profile }}
+          name: rax3000m-openwrt-25.12-latest-${{ inputs.profile }}
           path: |
             ib/bin/targets/mediatek/filogic/*
             ib/build-*.log
@@ -227,8 +288,15 @@ jobs:
         if: ${{ inputs.release == true }}
         working-directory: ib
         run: |
-          echo "release_tag=immortalwrt-${RESOLVED_VER}-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
-          cat bin/targets/mediatek/filogic/image.sha256 > ../release.txt
+          echo "release_tag=openwrt-${RESOLVED_VER}-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### SHA256 校验值"
+            echo '```text'
+            cat bin/targets/mediatek/filogic/image.sha256
+            echo '```'
+            echo
+            cat final-report.md
+          } > ../release.txt
 
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
@@ -240,12 +308,13 @@ jobs:
           body_path: release.txt
           files: ib/bin/targets/mediatek/filogic/*
 
-      - name: 清理旧 Release
-        uses: dev-drprasad/delete-older-releases@master
+      - name: 清理旧 Release（保留最新 5 个）
         if: ${{ inputs.release == true }}
-        continue-on-error: true
-        with:
-          keep_latest: 5
-          delete_tags: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release list -R "$REPO" --limit 100 --json tagName -q '.[5:][].tagName' | while read -r tag; do
+            echo "正在删除旧 Release 与 Tag: $tag"
+            gh release delete "$tag" -R "$REPO" --yes --cleanup-tag || true
+          done
