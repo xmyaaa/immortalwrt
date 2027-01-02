@@ -97,7 +97,7 @@ jobs:
           mkdir -p packages keys files/etc/apk/keys files/etc/apk/repositories.d
           ARCH="aarch64_cortex-a53"
 
-          # 1. 添加 PassWall 25.12 软件源与公钥（仅保留 passwall_packages 提供依赖，luci-app-passwall 直接从 GitHub Releases 下载实体包避免 SourceForge CDN 索引不同步）
+          # 1. 添加 PassWall 25.12 软件源与公钥（仅保留 passwall_packages 提供依赖；luci 包改为直接下载实体 .apk）
           PW_BASE="https://master.dl.sourceforge.net/project/openwrt-passwall-build"
           if curl -fsSL "$PW_BASE/apk.pub" -o keys/passwall.pem; then
             cp keys/passwall.pem files/etc/apk/keys/passwall.pem
@@ -114,18 +114,30 @@ jobs:
             echo "::warning::无法获取 PassWall APK 公钥"
           fi
 
-          # 2. 直接从 GitHub Releases 下载最新 PassWall LuCI 实体 .apk 包放入本地 packages/（保持原始文件名，严禁改名）
-          PW_JSON=$(curl -fsSL "https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall/releases/latest" || true)
-          if [ -n "$PW_JSON" ]; then
-            echo "$PW_JSON" | jq -r '.assets[].browser_download_url' | grep -E 'luci-(app-passwall|i18n-passwall-zh-cn).*\.apk$' | while read -r url; do
-              if [ -n "$url" ]; then
-                echo "下载 PassWall 实体包: $url"
-                wget -q -P packages/ "$url" || true
+          # 2. 从 GitHub Releases（遍历最近 5 个 Release）直接下载实体 .apk 包放入本地 packages/（注意：GitHub Releases 资产名可能带 25.12- 前缀或下划线，如 25.12-_luci-app-passwall_27.1.1_all.apk）
+          PW_RELEASES=$(curl -fsSL "https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall/releases?per_page=5" || true)
+          if [ -n "$PW_RELEASES" ]; then
+            for pkg in luci-app-passwall luci-i18n-passwall-zh-cn; do
+              URL=$(echo "$PW_RELEASES" | jq -r '.[].assets[].browser_download_url' | grep -E "25\.12.*${pkg}.*\.apk$" | head -n1)
+              [ -n "$URL" ] || URL=$(echo "$PW_RELEASES" | jq -r '.[].assets[].browser_download_url' | grep -E "${pkg}.*\.apk$" | head -n1)
+              if [ -n "$URL" ]; then
+                echo "下载 PassWall 实体包: $URL"
+                wget -q -P packages/ "$URL" || true
               fi
             done
           fi
 
-          # 3. 从 ImmortalWrt 25.12 软件源下载原版 OpenWrt 缺失的 luci-app-zerotier 与 vlmcsd 系列 APK 包放入本地 packages/
+          # 3. 兜底：若 GitHub Releases 未获取到 .apk，则从 ImmortalWrt 25.12 或 SourceForge PassWall 目录抓取实体 .apk 包
+          for pkg in luci-app-passwall luci-i18n-passwall-zh-cn; do
+            if ! ls packages/*${pkg}*.apk >/dev/null 2>&1; then
+              IMM_LUCI="https://downloads.immortalwrt.org/releases/packages-25.12/$ARCH/luci"
+              IDX_LUCI=$(curl -fsSL "$IMM_LUCI/" || true)
+              FN=$(echo "$IDX_LUCI" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
+              [ -n "$FN" ] && wget -q -P packages/ "$IMM_LUCI/$FN" || true
+            fi
+          done
+
+          # 4. 从 ImmortalWrt 25.12 软件源下载原版 OpenWrt 缺失的 luci-app-zerotier 与 vlmcsd 系列 APK 包放入本地 packages/
           IMM_BASE="https://downloads.immortalwrt.org/releases/packages-25.12/$ARCH"
           for sub in packages luci; do
             IDX=$(curl -fsSL "$IMM_BASE/$sub/" || true)
@@ -138,7 +150,7 @@ jobs:
             done
           done
 
-          # 4. 清理空文件并刷新缓存（注意：不删 keys/ 目录下的公钥，避免 APK 签名校验失败）
+          # 5. 清理空文件并刷新缓存
           find packages/ -type f -empty -delete || true
           rm -rf tmp/* 2>/dev/null || true
           echo "=== 本地 packages/ 目录内容 ==="
