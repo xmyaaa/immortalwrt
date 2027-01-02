@@ -97,7 +97,7 @@ jobs:
           mkdir -p packages keys files/etc/apk/keys files/etc/apk/repositories.d
           ARCH="aarch64_cortex-a53"
 
-          # 1. 添加 openwrt-passwall-build 25.12 官方 APK 软件源与公钥（提供 luci-app-passwall、v2ray-geosite/geoip 等）
+          # 1. 添加 openwrt-passwall-build 25.12 官方 APK 软件源与公钥（同时保留在 ImageBuilder 缓存目录供本地索引使用）
           PW_BASE="https://master.dl.sourceforge.net/project/openwrt-passwall-build"
           if curl -fsSL "$PW_BASE/apk.pub" -o keys/passwall.pem; then
             cp keys/passwall.pem files/etc/apk/keys/passwall.pem
@@ -136,6 +136,10 @@ jobs:
               fi
             done
           done
+
+          # 4. 清理下载可能残留的空文件，并强制刷新 ImageBuilder 本地索引缓存避免 package mentioned in index not found
+          find packages/ -type f -empty -delete || true
+          rm -rf dl/apk/* tmp/* 2>/dev/null || true
           ls -lh packages/ || true
 
       - name: 确认 profile 存在
@@ -165,7 +169,7 @@ jobs:
           chmod +x files/etc/uci-defaults/99-lan-ip
           cat files/etc/uci-defaults/99-lan-ip
 
-      - name: 编译（缺包自动剔除；排除失败自动退回不排除）
+      - name: 编译（缺包/索引异常自动剔除；排除失败自动退回不排除）
         working-directory: ib
         env:
           PROFILE: ${{ inputs.profile }}
@@ -177,12 +181,16 @@ jobs:
           for p in $EXCLUDE_PKGS; do EXCL="$EXCL -$p"; done
           WANT=$(echo $WANT_PKGS $EXTRA)
           REMOVED_ALL=""
-          build() { make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"; }
+          build() {
+            rm -rf tmp/ dl/apk/ 2>/dev/null || true
+            make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"
+          }
 
-          # 从日志里找「请求的包不存在」：兼容 apk（多种格式）与 opkg 报错格式。
+          # 从日志里找「请求的包不存在」或「package mentioned in index not found」：兼容 apk（多种格式）与 opkg 报错格式。
           find_missing() {
             { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}' || true
               grep -oE 'ERROR: [A-Za-z0-9._+-]+: no such package' "$1" | sed -E 's/^ERROR: ([^:]+):.*/\1/' || true
+              grep -oE 'ERROR: [A-Za-z0-9._+-]+: package mentioned in index not found' "$1" | sed -E 's/^ERROR: ([^:]+):.*/\1/' || true
               grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//" || true
             } | sort -u | tr '\n' ' ' || true
           }
@@ -198,16 +206,24 @@ jobs:
             MISSING=$(find_missing "build-$attempt.log")
             CHANGED=0
             if [ -n "$MISSING" ]; then
-              echo "日志里提到不存在的包：$MISSING"
+              echo "日志里提到不存在或索引失效的包：$MISSING"
               for m in $MISSING; do
                 case " $CORE_PKGS " in *" $m "*) echo "::error::基础包缺失：$m"; exit 1 ;; esac
               done
               NEW=""
               for p in $WANT; do
-                case " $MISSING " in
-                  *" $p "*) REMOVED_ALL="$REMOVED_ALL $p" ;;
-                  *) NEW="$NEW $p" ;;
-                esac
+                # 兼容带版本号的 apk 报错（如 luci-app-passwall-27.1.1-r1 匹配 luci-app-passwall）
+                MATCHED=0
+                for m in $MISSING; do
+                  case "$m" in
+                    "$p"|"$p"-[0-9]*) MATCHED=1; break ;;
+                  esac
+                done
+                if [ "$MATCHED" = 1 ]; then
+                  REMOVED_ALL="$REMOVED_ALL $p"
+                else
+                  NEW="$NEW $p"
+                fi
               done
               NEW=$(echo $NEW)
               if [ "$NEW" != "$WANT" ]; then WANT="$NEW"; CHANGED=1; fi
@@ -222,7 +238,16 @@ jobs:
             fi
             break
           done
-          [ "$FAILED" = 0 ] || { echo "::error::编译失败，请看 build-*.log"; exit 1; }
+          if [ "$FAILED" != 0 ]; then
+            echo "::error::编译失败，以下为最近一次编译日志中的 ERROR 摘要："
+            {
+              echo "### ❌ 编译失败错误摘要"
+              echo '```text'
+              grep -E "ERROR:|Cannot install|satisfy_dependencies|failed" "build-$attempt.log" | tail -n 50 || tail -n 50 "build-$attempt.log"
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           echo "FINAL_ATTEMPT=$attempt" >> "$GITHUB_ENV"
           echo "FINAL_WANT=$WANT" >> "$GITHUB_ENV"
           echo "MISSING_WANT=$(echo $REMOVED_ALL)" >> "$GITHUB_ENV"
@@ -273,10 +298,12 @@ jobs:
             [ "$FOUND" = 1 ] || echo "  - 无（均不在固件里）"
           } | tee final-report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 上传固件
+      - name: 上传固件与日志（含失败日志）
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rax3000m-openwrt-25.12-latest-${{ inputs.profile }}
+          if-no-files-found: warn
           path: |
             ib/bin/targets/mediatek/filogic/*
             ib/build-*.log
