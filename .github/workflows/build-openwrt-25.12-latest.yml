@@ -91,21 +91,19 @@ jobs:
           mv openwrt-imagebuilder-*/ ib
           wget -q "$BASE/config.buildinfo" -O ib/config.buildinfo || true
 
-      - name: 注入第三方软件源与补充包（PassWall 25.12 源 + vlmcsd）
+      - name: 注入第三方软件源与补充包（PassWall + ZeroTier + vlmcsd）
         working-directory: ib
         run: |
           mkdir -p packages keys files/etc/apk/keys files/etc/apk/repositories.d
           ARCH="aarch64_cortex-a53"
 
-          # 1. 添加 openwrt-passwall-build 25.12 官方 APK 软件源与公钥（同时保留在 ImageBuilder 缓存目录供本地索引使用）
+          # 1. 添加 PassWall 25.12 软件源与公钥（仅保留 passwall_packages 提供依赖，luci-app-passwall 直接从 GitHub Releases 下载实体包避免 SourceForge CDN 索引不同步）
           PW_BASE="https://master.dl.sourceforge.net/project/openwrt-passwall-build"
           if curl -fsSL "$PW_BASE/apk.pub" -o keys/passwall.pem; then
             cp keys/passwall.pem files/etc/apk/keys/passwall.pem
             if [ -f repositories ]; then
               cat << EOF >> repositories
           $PW_BASE/releases/packages-25.12/$ARCH/passwall_packages/packages.adb
-          $PW_BASE/releases/packages-25.12/$ARCH/passwall_luci/packages.adb
-          $PW_BASE/releases/packages-25.12/$ARCH/passwall2/packages.adb
           EOF
             fi
             cat << EOF > files/etc/apk/repositories.d/passwall.list
@@ -113,22 +111,25 @@ jobs:
           $PW_BASE/releases/packages-25.12/$ARCH/passwall_luci/packages.adb
           EOF
           else
-            echo "::warning::无法获取 PassWall APK 公钥，尝试从 GitHub Releases 下载"
+            echo "::warning::无法获取 PassWall APK 公钥"
           fi
 
-          # 2. 兜底从 GitHub Releases 下载最新版 PassWall APK 包放入本地 packages/ 目录（保持原始文件名，严禁改名）
+          # 2. 直接从 GitHub Releases 下载最新 PassWall LuCI 实体 .apk 包放入本地 packages/（保持原始文件名，严禁改名）
           PW_JSON=$(curl -fsSL "https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall/releases/latest" || true)
           if [ -n "$PW_JSON" ]; then
             echo "$PW_JSON" | jq -r '.assets[].browser_download_url' | grep -E 'luci-(app-passwall|i18n-passwall-zh-cn).*\.apk$' | while read -r url; do
-              [ -n "$url" ] && wget -q -P packages/ "$url" || true
+              if [ -n "$url" ]; then
+                echo "下载 PassWall 实体包: $url"
+                wget -q -P packages/ "$url" || true
+              fi
             done
           fi
 
-          # 3. 从 ImmortalWrt 25.12 软件源下载原版 OpenWrt 缺失的 vlmcsd 系列 APK 包放入本地 packages/
+          # 3. 从 ImmortalWrt 25.12 软件源下载原版 OpenWrt 缺失的 luci-app-zerotier 与 vlmcsd 系列 APK 包放入本地 packages/
           IMM_BASE="https://downloads.immortalwrt.org/releases/packages-25.12/$ARCH"
           for sub in packages luci; do
             IDX=$(curl -fsSL "$IMM_BASE/$sub/" || true)
-            for pkg in vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn; do
+            for pkg in vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-zerotier luci-i18n-zerotier-zh-cn; do
               FN=$(echo "$IDX" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
               if [ -n "$FN" ]; then
                 echo "下载补充包: $FN"
@@ -137,9 +138,10 @@ jobs:
             done
           done
 
-          # 4. 清理下载可能残留的空文件，并强制刷新 ImageBuilder 本地索引缓存避免 package mentioned in index not found
+          # 4. 清理空文件并刷新缓存（注意：不删 keys/ 目录下的公钥，避免 APK 签名校验失败）
           find packages/ -type f -empty -delete || true
-          rm -rf dl/apk/* tmp/* 2>/dev/null || true
+          rm -rf tmp/* 2>/dev/null || true
+          echo "=== 本地 packages/ 目录内容 ==="
           ls -lh packages/ || true
 
       - name: 确认 profile 存在
@@ -182,11 +184,11 @@ jobs:
           WANT=$(echo $WANT_PKGS $EXTRA)
           REMOVED_ALL=""
           build() {
-            rm -rf tmp/ dl/apk/ 2>/dev/null || true
+            rm -rf tmp/ 2>/dev/null || true
             make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"
           }
 
-          # 从日志里找「请求的包不存在」或「package mentioned in index not found」：兼容 apk（多种格式）与 opkg 报错格式。
+          # 从日志里找「请求的包不存在」或「package mentioned in index not found」
           find_missing() {
             { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}' || true
               grep -oE 'ERROR: [A-Za-z0-9._+-]+: no such package' "$1" | sed -E 's/^ERROR: ([^:]+):.*/\1/' || true
@@ -212,7 +214,6 @@ jobs:
               done
               NEW=""
               for p in $WANT; do
-                # 兼容带版本号的 apk 报错（如 luci-app-passwall-27.1.1-r1 匹配 luci-app-passwall）
                 MATCHED=0
                 for m in $MISSING; do
                   case "$m" in
