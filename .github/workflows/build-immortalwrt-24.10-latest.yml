@@ -43,6 +43,7 @@ env:
     mt7981-wo-firmware
 
   # 想要的包：缺哪个会自动剔除并在摘要里列出，不会悄悄丢掉
+  # 提示：ImmortalWrt 官方源不含 passwall，若未添加第三方源，下方 passwall 相关包会自动剔除
   WANT_PKGS: >-
     luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
     zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
@@ -50,11 +51,13 @@ env:
     luci-proto-ipv6 odhcp6c odhcpd-ipv6only
     luci-app-samba4 luci-i18n-samba4-zh-cn
     v2ray-geosite v2ray-geoip
-    
 
   # 不需要的包：先尝试排除；排除失败或导致编译失败时，自动退回「不排除」并在摘要里提醒
   EXCLUDE_PKGS: >-
-    shadowsocksr-libev-ssr-redir 
+    shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
+    shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
+    shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
+    v2ray-plugin simple-obfs simple-obfs-client
 
 jobs:
   build:
@@ -67,7 +70,7 @@ jobs:
 
       - name: 自动选择 24.10 系列最新版本，下载并校验 ImageBuilder
         run: |
-          ROOT="https://downloads.immortalwrt.org/releases"
+          ROOT="https://immortalwrt.org"
           SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
           VER=""
           for v in $(curl -fsSL "$ROOT/" | grep -oE "${SER_RE}\.[0-9]+" | sort -uV | tac); do
@@ -81,9 +84,9 @@ jobs:
           test -n "$FILE" || { echo "::error::在 $BASE 找不到 ImageBuilder 文件"; exit 1; }
           wget -q "$BASE/$FILE"
           wget -q "$BASE/sha256sums"
-          sha256sum -c sha256sums --ignore-missing
+          grep "$FILE" sha256sums | sha256sum -c -
           tar -xf "$FILE"
-          rm -f "$FILE"
+          rm -f "$FILE" sha256sums
           mv immortalwrt-imagebuilder-*/ ib
 
       - name: 确认 profile 存在
@@ -128,7 +131,6 @@ jobs:
           build() { make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"; }
 
           # 从日志里找「请求的包不存在」：兼容 apk 与 opkg 两种报错格式。
-          # 注意：不能把 opkg 的 "Cannot install package X" 也当作缺包，那也可能是依赖冲突，会误删 passwall。
           find_missing() {
             { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}' || true
               grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//" || true
@@ -137,7 +139,7 @@ jobs:
 
           USE_EXCL=1
           FAILED=1
-          for attempt in 1 2 3; do
+          for attempt in $(seq 1 10); do
             ARGS="$BASE_ARGS $CORE_PKGS $WANT"
             [ "$USE_EXCL" = 1 ] && ARGS="$ARGS $EXCL"
             echo "===== 第 $attempt 次尝试（排除=$USE_EXCL）====="
@@ -182,7 +184,7 @@ jobs:
         run: |
           OUT=bin/targets/mediatek/filogic
           ls -lh $OUT
-          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.*)
+          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.* | head -n1)
           test -s "$IMG"
           (cd $OUT && sha256sum "$(basename "$IMG")" | tee image.sha256)
           MAN=$(ls $OUT/*.manifest | head -n1)
@@ -197,7 +199,11 @@ jobs:
             for p in $CORE_PKGS $FINAL_WANT; do grep "^$p - " "$MAN" | sed 's/^/- /'; done
             echo
             echo "### 想要的包：**源里没有，已剔除**"
-            for p in ${MISSING_WANT:-}; do echo "- $p"; done
+            if [ -n "${MISSING_WANT:-}" ]; then
+              for p in $MISSING_WANT; do echo "- $p"; done
+            else
+              echo "- 无"
+            fi
             echo
             echo "### 排除的包"
             if [ "${EXCL_REVERTED:-0}" = 1 ]; then
@@ -209,7 +215,7 @@ jobs:
             for p in $EXCLUDE_PKGS; do
               if grep -q "^$p - " "$MAN"; then echo "  - $p"; FOUND=1; fi
             done
-            [ "$FOUND" = 1 ] || echo "  - 无（四个都不在固件里）"
+            [ "$FOUND" = 1 ] || echo "  - 无（均不在固件里）"
           } | tee final-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传固件
@@ -240,12 +246,13 @@ jobs:
           body_path: release.txt
           files: ib/bin/targets/mediatek/filogic/*
 
-      - name: 清理旧 Release
-        uses: dev-drprasad/delete-older-releases@master
+      - name: 清理旧 Release（保留最新 5 个）
         if: ${{ inputs.release == true }}
-        continue-on-error: true
-        with:
-          keep_latest: 5
-          delete_tags: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release list -R "$REPO" --limit 100 --json tagName -q '.[5:][].tagName' | while read -r tag; do
+            echo "正在删除旧 Release 与 Tag: $tag"
+            gh release delete "$tag" -R "$REPO" --yes --cleanup-tag || true
+          done
