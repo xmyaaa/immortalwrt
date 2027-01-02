@@ -114,46 +114,52 @@ jobs:
             echo "::warning::无法获取 PassWall APK 公钥"
           fi
 
-          # 2. 从 GitHub Releases（遍历最近 5 个 Release）直接下载实体 .apk 包放入本地 packages/（注意：GitHub Releases 资产名可能带 25.12- 前缀或下划线，如 25.12-_luci-app-passwall_27.1.1_all.apk）
+          # 2. 直接抓取 PassWall 最新发布的 APK 实体包（不使用 SourceForge 滞后的 packages.adb，避免 index not found）
+          # 优先从 GitHub Releases 匹配实际文件名格式（如 25.12-_luci-app-passwall-27.1.1-r1.apk 或 luci-app-passwall-27.1.1-r1.apk）
           PW_RELEASES=$(curl -fsSL "https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall/releases?per_page=5" || true)
           if [ -n "$PW_RELEASES" ]; then
             for pkg in luci-app-passwall luci-i18n-passwall-zh-cn; do
               URL=$(echo "$PW_RELEASES" | jq -r '.[].assets[].browser_download_url' | grep -E "25\.12.*${pkg}.*\.apk$" | head -n1)
               [ -n "$URL" ] || URL=$(echo "$PW_RELEASES" | jq -r '.[].assets[].browser_download_url' | grep -E "${pkg}.*\.apk$" | head -n1)
               if [ -n "$URL" ]; then
-                echo "下载 PassWall 实体包: $URL"
+                echo "从 GitHub 下载 PassWall 实体包: $URL"
                 wget -q -P packages/ "$URL" || true
               fi
             done
           fi
 
-          # 3. 兜底：若 GitHub Releases 未获取到 .apk，则从 ImmortalWrt 25.12 或 SourceForge PassWall 目录抓取实体 .apk 包
+          # 3. 兜底 A：从 openwrt-passwall-build 的 passwall_luci 目录列表直接匹配实际 .apk 文件名下载（绕开未同步的 packages.adb）
           for pkg in luci-app-passwall luci-i18n-passwall-zh-cn; do
             if ! ls packages/*${pkg}*.apk >/dev/null 2>&1; then
-              IMM_LUCI="https://downloads.immortalwrt.org/releases/packages-25.12/$ARCH/luci"
-              IDX_LUCI=$(curl -fsSL "$IMM_LUCI/" || true)
-              FN=$(echo "$IDX_LUCI" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
-              [ -n "$FN" ] && wget -q -P packages/ "$IMM_LUCI/$FN" || true
+              SF_LUCI="https://sourceforge.net/projects/openwrt-passwall-build/files/releases/packages-25.12/$ARCH/passwall_luci/"
+              FN=$(curl -fsSL "$SF_LUCI" | grep -oE "${pkg}-[0-9][A-Za-z0-9._-]*\.apk" | head -n1)
+              if [ -n "$FN" ]; then
+                echo "从 SourceForge 目录直链下载: $FN"
+                wget -q -O "packages/$FN" "$PW_BASE/releases/packages-25.12/$ARCH/passwall_luci/$FN" || true
+              fi
             fi
           done
 
-          # 4. 从 ImmortalWrt 25.12 软件源下载原版 OpenWrt 缺失的 luci-app-zerotier 与 vlmcsd 系列 APK 包放入本地 packages/
+          # 4. 兜底 B：从 ImmortalWrt 25.12 软件源下载缺失的 luci-app-passwall / luci-app-zerotier / vlmcsd 系列实体 APK 包
           IMM_BASE="https://downloads.immortalwrt.org/releases/packages-25.12/$ARCH"
           for sub in packages luci; do
             IDX=$(curl -fsSL "$IMM_BASE/$sub/" || true)
-            for pkg in vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-zerotier luci-i18n-zerotier-zh-cn; do
-              FN=$(echo "$IDX" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
-              if [ -n "$FN" ]; then
-                echo "下载补充包: $FN"
-                wget -q -P packages/ "$IMM_BASE/$sub/$FN" || true
+            for pkg in luci-app-passwall luci-i18n-passwall-zh-cn vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-zerotier luci-i18n-zerotier-zh-cn; do
+              if ! ls packages/*${pkg}*.apk >/dev/null 2>&1; then
+                FN=$(echo "$IDX" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
+                if [ -n "$FN" ]; then
+                  echo "从 ImmortalWrt 源下载补充包: $FN"
+                  wget -q -P packages/ "$IMM_BASE/$sub/$FN" || true
+                fi
               fi
             done
           done
 
-          # 5. 清理空文件并刷新缓存
+          # 5. 关键步骤：清理空文件，并强制删除 ImageBuilder 自带的旧 packages/packages.adb 索引，逼迫 make image 重新扫描本地 packages/ 目录生成最新索引！
           find packages/ -type f -empty -delete || true
+          rm -f packages/packages.adb packages/Packages* 2>/dev/null || true
           rm -rf tmp/* 2>/dev/null || true
-          echo "=== 本地 packages/ 目录内容 ==="
+          echo "=== 本地 packages/ 目录最终实体包列表 ==="
           ls -lh packages/ || true
 
       - name: 确认 profile 存在
