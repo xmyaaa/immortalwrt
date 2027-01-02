@@ -70,37 +70,36 @@ jobs:
       - name: 自动选择 24.10 系列最新版本，下载并校验 ImageBuilder
         run: |
           ROOT="https://downloads.immortalwrt.org/releases"
-          SER_RE=(echo "SERIES" | sed 's/\./\\./g')
+          SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
           VER=""
-          for v in \$(curl -fsSL "\(ROOT/" \vert{} grep -oE "\){SER_RE}\.[0-9]+" | sort -uV | tac); do
-            if curl -fsSL "ROOT/v/targets/mediatek/filogic/" | grep -q 'immortalwrt-imagebuilder'; then VER="\$v"; break; fi
+          for v in $(curl -fsSL "$ROOT/" | grep -oE "${SER_RE}\.[0-9]+" | sort -uV | tac); do
+            if curl -fsSL "$ROOT/$v/targets/mediatek/filogic/" | grep -q 'immortalwrt-imagebuilder'; then VER="$v"; break; fi
           done
-          test -n "\(VER" \vert{}\vert{} { echo "::error::找不到 \){SERIES} 系列里带 filogic ImageBuilder 的版本"; exit 1; }
-          echo "使用版本: \$VER"
-          echo "RESOLVED_VER=VER" >> "GITHUB_ENV"
-          BASE="ROOT/VER/targets/mediatek/filogic"
-          FILE=(curl -fsSL "BASE/" | grep -oE 'immortalwrt-imagebuilder-[A-Za-z0-9._-]+\.tar\.(zst|xz)' | head -n1)
-          test -n "\(FILE" \vert{}\vert{} { echo "::error::在 \)BASE 找不到 ImageBuilder 文件"; exit 1; }
-          wget -q "BASE/FILE"
-          wget -q "\$BASE/sha256sums"
-          grep "\$FILE" sha256sums | sha256sum -c -
-          tar -xf "\$FILE"
-          rm -f "\$FILE" sha256sums
+          test -n "$VER" || { echo "::error::找不到 ${SERIES} 系列里带 filogic ImageBuilder 的版本"; exit 1; }
+          echo "使用版本: $VER"
+          echo "RESOLVED_VER=$VER" >> "$GITHUB_ENV"
+          BASE="$ROOT/$VER/targets/mediatek/filogic"
+          FILE=$(curl -fsSL "$BASE/" | grep -oE 'immortalwrt-imagebuilder-[A-Za-z0-9._-]+\.tar\.(zst|xz)' | head -n1)
+          test -n "$FILE" || { echo "::error::在 $BASE 找不到 ImageBuilder 文件"; exit 1; }
+          wget -q "$BASE/$FILE"
+          wget -q "$BASE/sha256sums"
+          grep "$FILE" sha256sums | sha256sum -c -
+          tar -xf "$FILE"
+          rm -f "$FILE" sha256sums
           mv immortalwrt-imagebuilder-*/ ib
-          # 下载官方的 config.buildinfo 备用
-          wget -q "\$BASE/config.buildinfo" -O ib/config.buildinfo || true
+          wget -q "$BASE/config.buildinfo" -O ib/config.buildinfo || true
 
       - name: 确认 profile 存在
         working-directory: ib
         env:
-          PROFILE: \${{ inputs.profile }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           make info | tee info.txt
           {
             echo "### 本版本里和 RAX3000M 有关的 profile"
             grep -i rax3000m info.txt | sed 's/^/- /'
-          } | tee -a "\$GITHUB_STEP_SUMMARY"
-          grep -q "^\({PROFILE}:" info.txt \vert{}\vert{} { echo "::error::profile \){PROFILE} 不存在"; exit 1; }
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "^${PROFILE}:" info.txt || { echo "::error::profile ${PROFILE} 不存在"; exit 1; }
 
       - name: 写入首次启动配置（默认 LAN 地址）
         working-directory: ib
@@ -109,7 +108,7 @@ jobs:
           cat > files/etc/uci-defaults/99-lan-ip <<EOS
           #!/bin/sh
           uci -q delete network.lan.ipaddr
-          uci set network.lan.ipaddr='\${LAN_IP}'
+          uci set network.lan.ipaddr='${LAN_IP}'
           uci set network.lan.netmask='255.255.255.0'
           uci commit network
           exit 0
@@ -120,115 +119,114 @@ jobs:
       - name: 编译（缺包自动剔除；排除失败自动退回不排除）
         working-directory: ib
         env:
-          PROFILE: \${{ inputs.profile }}
-          EXTRA: \${{ inputs.extra_pkgs }}
+          PROFILE: ${{ inputs.profile }}
+          EXTRA: ${{ inputs.extra_pkgs }}
         run: |
           set -o pipefail
           BASE_ARGS="-dnsmasq dnsmasq-full"
           EXCL=""
-          for p in \$EXCLUDE_PKGS; do EXCL="EXCL -p"; done
-          WANT=\$(echo \(WANT_PKGS\)EXTRA)
+          for p in $EXCLUDE_PKGS; do EXCL="$EXCL -$p"; done
+          WANT=$(echo $WANT_PKGS $EXTRA)
           REMOVED_ALL=""
-          build() { make image PROFILE="\$PROFILE" PACKAGES="\$1" FILES=files 2>&1 | tee "\$2"; }
+          build() { make image PROFILE="$PROFILE" PACKAGES="$1" FILES=files 2>&1 | tee "$2"; }
 
           # 从日志里找「请求的包不存在」：兼容 apk 与 opkg 两种报错格式。
           find_missing() {
-            { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ no such package' "\$1" | awk '{print \$1}' || true
-              grep -oE "Unknown package '[^']+'" "\$1" | sed "s/Unknown package '//;s/'\$//" || true
+            { grep -oE '^[[:space:]]+[A-Za-z0-9._+-]+ \(no such package\)' "$1" | awk '{print $1}' || true
+              grep -oE "Unknown package '[^']+'" "$1" | sed "s/Unknown package '//;s/'$//" || true
             } | sort -u | tr '\n' ' ' || true
           }
 
           USE_EXCL=1
           FAILED=1
-          for attempt in \$(seq 1 10); do
-            ARGS="\$BASE_ARGS \(CORE_PKGS\)WANT"
-            [ "\$USE_EXCL" = 1 ] && ARGS="ARGS EXCL"
-            echo "===== 第 attempt 次尝试（排除=USE_EXCL）====="
-            if build "ARGS" "build-attempt.log"; then FAILED=0; break; fi
+          for attempt in $(seq 1 10); do
+            ARGS="$BASE_ARGS $CORE_PKGS $WANT"
+            [ "$USE_EXCL" = 1 ] && ARGS="$ARGS $EXCL"
+            echo "===== 第 $attempt 次尝试（排除=$USE_EXCL）====="
+            if build "$ARGS" "build-$attempt.log"; then FAILED=0; break; fi
 
-            MISSING=\((find_missing "build-\)attempt.log")
+            MISSING=$(find_missing "build-$attempt.log")
             CHANGED=0
-            if [ -n "\$MISSING" ]; then
-              echo "日志里提到不存在的包：\$MISSING"
-              for m in \$MISSING; do
-                case " \$CORE_PKGS " in *" m "*) echo "::error::基础包缺失：m"; exit 1 ;; esac
+            if [ -n "$MISSING" ]; then
+              echo "日志里提到不存在的包：$MISSING"
+              for m in $MISSING; do
+                case " $CORE_PKGS " in *" $m "*) echo "::error::基础包缺失：$m"; exit 1 ;; esac
               done
               NEW=""
-              for p in \$WANT; do
-                case " \$MISSING " in
-                  *" \$p "*) REMOVED_ALL="\(REMOVED_ALL\)p" ;;
-                  *) NEW="NEW p" ;;
+              for p in $WANT; do
+                case " $MISSING " in
+                  *" $p "*) REMOVED_ALL="$REMOVED_ALL $p" ;;
+                  *) NEW="$NEW $p" ;;
                 esac
               done
-              NEW=(echo NEW)
-              if [ "NEW" != "WANT" ]; then WANT="\$NEW"; CHANGED=1; fi
+              NEW=$(echo $NEW)
+              if [ "$NEW" != "$WANT" ]; then WANT="$NEW"; CHANGED=1; fi
             fi
-            [ "\$CHANGED" = 1 ] && continue
+            [ "$CHANGED" = 1 ] && continue
 
-            if [ "\$USE_EXCL" = 1 ]; then
+            if [ "$USE_EXCL" = 1 ]; then
               echo "::warning::带排除参数的编译失败，退回不排除重试"
               USE_EXCL=0
-              echo "EXCL_REVERTED=1" >> "\$GITHUB_ENV"
+              echo "EXCL_REVERTED=1" >> "$GITHUB_ENV"
               continue
             fi
             break
           done
-          [ "\$FAILED" = 0 ] || { echo "::error::编译失败，请看 build-*.log"; exit 1; }
-          echo "FINAL_ATTEMPT=attempt" >> "GITHUB_ENV"
-          echo "FINAL_WANT=WANT" >> "GITHUB_ENV"
-          echo "MISSING_WANT=\$(echo \(REMOVED_ALL)" >> "\)GITHUB_ENV"
+          [ "$FAILED" = 0 ] || { echo "::error::编译失败，请看 build-*.log"; exit 1; }
+          echo "FINAL_ATTEMPT=$attempt" >> "$GITHUB_ENV"
+          echo "FINAL_WANT=$WANT" >> "$GITHUB_ENV"
+          echo "MISSING_WANT=$(echo $REMOVED_ALL)" >> "$GITHUB_ENV"
 
       - name: 校验产物与包清单
         working-directory: ib
         env:
-          PROFILE: \${{ inputs.profile }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           OUT=bin/targets/mediatek/filogic
-          # 将 config.buildinfo 放入输出目录以便随 Release 一起发布
           if [ -s config.buildinfo ]; then
-            cp config.buildinfo "\$OUT/config.buildinfo"
+            cp config.buildinfo "$OUT/config.buildinfo"
           elif [ -s .config ]; then
-            cp .config "\$OUT/config.buildinfo"
+            cp .config "$OUT/config.buildinfo"
           fi
-          ls -lh \$OUT
-          IMG=\$(ls OUT/*-{PROFILE}-squashfs-sysupgrade.* | head -n1)
-          test -s "\$IMG"
-          (cd \$OUT && sha256sum "(basename "IMG")" | tee image.sha256)
-          MAN=(ls OUT/*.manifest | head -n1)
+          ls -lh $OUT
+          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.* | head -n1)
+          test -s "$IMG"
+          (cd $OUT && sha256sum "$(basename "$IMG")" | tee image.sha256)
+          MAN=$(ls $OUT/*.manifest | head -n1)
           {
-            echo "## 固件校验（ImmortalWrt \${RESOLVED_VER}）"
-            echo "固件文件：(basename "IMG")，大小 \((stat -c \%s "\)IMG") 字节"
-            echo "默认 LAN 地址：\${LAN_IP}（首次启动时由 uci-defaults 写入）"
+            echo "## 固件校验（ImmortalWrt ${RESOLVED_VER}）"
+            echo "固件文件：$(basename "$IMG")，大小 $(stat -c %s "$IMG") 字节"
+            echo "默认 LAN 地址：${LAN_IP}（首次启动时由 uci-defaults 写入）"
             echo
             echo "> **警告**：这是 OpenWrt U-Boot 布局（fit 卷，无 NMBM）的固件，只适合已换成官方 U-Boot 的路由器。"
             echo
             echo "### 已写进固件（含版本号）"
-            for p in \(CORE_PKGS\)FINAL_WANT; do grep "^p - " "MAN" | sed 's/^/- /'; done
+            for p in $CORE_PKGS $FINAL_WANT; do grep "^$p - " "$MAN" | sed 's/^/- /'; done
             echo
             echo "### 想要的包：**源里没有，已剔除**"
-            if [ -n "\${MISSING_WANT:-}" ]; then
-              for p in \$MISSING_WANT; do echo "- \$p"; done
+            if [ -n "${MISSING_WANT:-}" ]; then
+              for p in $MISSING_WANT; do echo "- $p"; done
             else
               echo "- 无"
             fi
             echo
             echo "### 排除的包"
-            if [ "\${EXCL_REVERTED:-0}" = 1 ]; then
+            if [ "${EXCL_REVERTED:-0}" = 1 ]; then
               echo "- **排除参数导致编译失败，已退回不排除重编**。下面这些包因此留在了固件里（若存在）："
             else
               echo "- 已尝试排除。仍然留在固件里的（说明被依赖带入、排除没生效）："
             fi
             FOUND=0
-            for p in \$EXCLUDE_PKGS; do
-              if grep -q "^p - " "MAN"; then echo "  - \$p"; FOUND=1; fi
+            for p in $EXCLUDE_PKGS; do
+              if grep -q "^$p - " "$MAN"; then echo "  - $p"; FOUND=1; fi
             done
-            [ "\$FOUND" = 1 ] || echo "  - 无（均不在固件里）"
-          } | tee final-report.md >> "\$GITHUB_STEP_SUMMARY"
+            [ "$FOUND" = 1 ] || echo "  - 无（均不在固件里）"
+          } | tee final-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传固件
         uses: actions/upload-artifact@v4
         with:
-          name: rax3000m-immortalwrt-24.10-latest-\${{ inputs.profile }}
+          name: rax3000m-immortalwrt-24.10-latest-${{ inputs.profile }}
           path: |
             ib/bin/targets/mediatek/filogic/*
             ib/build-*.log
@@ -237,10 +235,10 @@ jobs:
 
       - name: 生成 Release 标识
         id: tag
-        if: \${{ inputs.release == true }}
+        if: ${{ inputs.release == true }}
         working-directory: ib
         run: |
-          echo "release_tag=immortalwrt-\${RESOLVED_VER}-\((date +"\%Y.\%m.\%d-\%H\%M")" >> "\)GITHUB_OUTPUT"
+          echo "release_tag=immortalwrt-${RESOLVED_VER}-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
           {
             echo "### SHA256 校验值"
             echo '```text'
