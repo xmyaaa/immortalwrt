@@ -41,21 +41,24 @@ env:
     kmod-fs-ext4 kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-exfat
     e2fsprogs f2fsck mkf2fs
 
-  # 想要的包（含原版官方源包 + ImmortalWrt 25.12 源补充的 passwall / zerotier / vlmcsd 等）：缺哪个会自动剔除并在摘要里列出
+  # 想要的包（含原版官方源包 + ImmortalWrt 25.12 源补充的 passwall 及其全部依赖组件 / zerotier / vlmcsd）：缺哪个会自动剔除并在摘要里列出
   WANT_PKGS: >-
     luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
     zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
     luci-app-passwall luci-i18n-passwall-zh-cn
+    chinadns-ng dns2socks geoview ipt2socks
+    shadowsocks-rust-sslocal shadowsocks-rust-ssserver
+    simple-obfs-client tcping v2ray-plugin
     luci-proto-ipv6 odhcp6c odhcpd-ipv6only
     luci-app-samba4 luci-i18n-samba4-zh-cn
     v2ray-geosite v2ray-geoip
 
-  # 不需要的包：先尝试排除；排除失败或导致编译失败时，自动退回「不排除」并在摘要里提醒
+  # 不需要的包（已移除与 WANT_PKGS 冲突的 shadowsocks-rust / v2ray-plugin / simple-obfs-client）：先尝试排除；排除失败或导致编译失败时，自动退回「不排除」并在摘要里提醒
   EXCLUDE_PKGS: >-
     shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-server
-    shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocks-rust-ssurl
+    shadowsocks-rust-ssurl
     shadowsocks-libev-ss-redir shadowsocks-libev-ss-local shadowsocks-libev-ss-server
-    v2ray-plugin simple-obfs simple-obfs-client
+    simple-obfs
 
   # PassWall 组件开关说明（注：ImageBuilder 仅打包预编译包，不执行 Kconfig 编译开关，保留作记录说明）
   # EXCLUDE_FLAGS: ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server Shadowsocks_Rust_Client Shadowsocks_Rust_Server V2ray_Plugin Simple_Obfs
@@ -91,13 +94,13 @@ jobs:
           mv openwrt-imagebuilder-*/ ib
           wget -q "$BASE/config.buildinfo" -O ib/config.buildinfo || true
 
-      - name: 从 ImmortalWrt 25.12 最新版本源提取补充包（PassWall + ZeroTier + vlmcsd）
+      - name: 从 ImmortalWrt 25.12 最新版本源提取补充包（PassWall + 依赖组件 + ZeroTier + vlmcsd）
         working-directory: ib
         run: |
           mkdir -p packages keys files/etc/apk/keys files/etc/apk/repositories.d
           ARCH="aarch64_cortex-a53"
 
-          # 1. 动态探测 ImmortalWrt 25.12 系列里「最新且带 filogic ImageBuilder」的版本号（与你查询的官方源保持一致）
+          # 1. 动态探测 ImmortalWrt 25.12 系列里「最新且带 filogic ImageBuilder」的版本号
           IMM_ROOT="https://downloads.immortalwrt.org/releases"
           SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
           IMM_VER=""
@@ -106,24 +109,21 @@ jobs:
           done
           echo "匹配到的 ImmortalWrt 25.12 最新源版本: ${IMM_VER:-packages-25.12}"
 
-          # 2. 确定软件包索引基地址（优先使用 packages-25.12 通用架构源，同时检查具体版本号下的 packages 目录）
+          # 2. 确定软件包索引基地址
           IMM_PKG_BASES="$IMM_ROOT/packages-25.12/$ARCH"
           if [ -n "$IMM_VER" ]; then
             IMM_PKG_BASES="$IMM_PKG_BASES $IMM_ROOT/$IMM_VER/packages/$ARCH"
           fi
 
-          # 3. 挂载 ImmortalWrt 25.12 公钥与 packages/luci 仓库（解决 PassWall 所需的所有底层依赖，彻底避开 SourceForge 滞后源）
-          if curl -fsSL "https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT/targets/mediatek/filogic/immortalwrt-25.12-SNAPSHOT-mediatek-filogic.manifest" >/dev/null 2>&1 || true; then
-            # 从 ImmortalWrt 25.12 ImageBuilder 中获取官方公钥，或直接挂载其 packages.adb 供构建时解析依赖
-            IMM_IB_BASE="$IMM_ROOT/${IMM_VER:-25.12.0}/targets/mediatek/filogic"
-            IMM_IB_FILE=$(curl -fsSL "$IMM_IB_BASE/" | grep -oE 'immortalwrt-imagebuilder-[A-Za-z0-9._-]+\.tar\.(zst|xz)' | head -n1 || true)
-            if [ -n "$IMM_IB_FILE" ]; then
-              wget -q "$IMM_IB_BASE/$IMM_IB_FILE" -O /tmp/imm-ib.tar.zst || true
-              mkdir -p /tmp/imm-keys
-              tar -xf /tmp/imm-ib.tar.zst --wildcards '*/keys/*' -C /tmp/imm-keys 2>/dev/null || true
-              cp -f /tmp/imm-keys/*/keys/* keys/ 2>/dev/null || true
-              rm -rf /tmp/imm-ib.tar.zst /tmp/imm-keys
-            fi
+          # 3. 从 ImmortalWrt 25.12 ImageBuilder 提取公钥，并挂载 packages/luci 仓库
+          IMM_IB_BASE="$IMM_ROOT/${IMM_VER:-25.12.0}/targets/mediatek/filogic"
+          IMM_IB_FILE=$(curl -fsSL "$IMM_IB_BASE/" | grep -oE 'immortalwrt-imagebuilder-[A-Za-z0-9._-]+\.tar\.(zst|xz)' | head -n1 || true)
+          if [ -n "$IMM_IB_FILE" ]; then
+            wget -q "$IMM_IB_BASE/$IMM_IB_FILE" -O /tmp/imm-ib.tar.zst || true
+            mkdir -p /tmp/imm-keys
+            tar -xf /tmp/imm-ib.tar.zst --wildcards '*/keys/*' -C /tmp/imm-keys 2>/dev/null || true
+            cp -f /tmp/imm-keys/*/keys/* keys/ 2>/dev/null || true
+            rm -rf /tmp/imm-ib.tar.zst /tmp/imm-keys
           fi
 
           if [ -f repositories ]; then
@@ -134,14 +134,13 @@ jobs:
           fi
 
           # 4. 直接从 ImmortalWrt 25.12 官方源下载所有原版 OpenWrt 缺失的实体 .apk 包放入本地 packages/
-          TARGET_PKGS="luci-app-passwall luci-i18n-passwall-zh-cn v2ray-geosite v2ray-geoip vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-zerotier luci-i18n-zerotier-zh-cn"
+          TARGET_PKGS="luci-app-passwall luci-i18n-passwall-zh-cn chinadns-ng dns2socks geoview ipt2socks shadowsocks-rust-sslocal shadowsocks-rust-ssserver simple-obfs-client tcping v2ray-plugin v2ray-geosite v2ray-geoip vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-zerotier luci-i18n-zerotier-zh-cn"
           for base_url in $IMM_PKG_BASES; do
             for sub in luci packages; do
               IDX=$(curl -fsSL "$base_url/$sub/" || true)
               [ -z "$IDX" ] && continue
               for pkg in $TARGET_PKGS; do
                 if ! ls packages/${pkg}-[0-9]*.apk >/dev/null 2>&1; then
-                  # 注意：HTML 链接中可能带有 URL 编码或版本号，精确匹配 href="pkg-version.apk"
                   FN=$(echo "$IDX" | grep -oE "href=\"${pkg}-[0-9][^\"]*\.apk\"" | sed 's/^href="//;s/"$//' | head -n1)
                   [ -n "$FN" ] || FN=$(echo "$IDX" | grep -oE "${pkg}-[0-9][^\"'<>[:space:]]*\.apk" | head -n1)
                   if [ -n "$FN" ]; then
@@ -215,7 +214,7 @@ jobs:
 
           USE_EXCL=1
           FAILED=1
-          for attempt in $(seq 1 12); do
+          for attempt in $(seq 1 15); do
             ARGS="$BASE_ARGS $CORE_PKGS $WANT"
             [ "$USE_EXCL" = 1 ] && ARGS="$ARGS $EXCL"
             echo "===== 第 $attempt 次尝试（排除=$USE_EXCL）====="
