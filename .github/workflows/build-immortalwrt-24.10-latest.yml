@@ -70,7 +70,7 @@ jobs:
 
       - name: 自动选择 24.10 系列最新版本，下载并校验 ImageBuilder
         run: |
-          ROOT="https://immortalwrt.org"
+          ROOT="https://downloads.immortalwrt.org/releases"
           SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
           VER=""
           for v in $(curl -fsSL "$ROOT/" | grep -oE "${SER_RE}\.[0-9]+" | sort -uV | tac); do
